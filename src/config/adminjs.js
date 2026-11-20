@@ -48,6 +48,10 @@ async function setupAdminJS() {
       companyName: 'Contech IoT Admin',
       logo: false,
       withMadeWithLove: false,
+      // Keep the Contech accent colours, but leave AdminJS's default
+      // backgrounds and text colours alone. Overriding only `bg`/`surface`
+      // left `container` and `sidebar` white while `text` was near-white,
+      // which made the login card and tables unreadable.
       theme: {
         colors: {
           primary100: '#6366f1',
@@ -55,15 +59,7 @@ async function setupAdminJS() {
           primary60: '#4338ca',
           primary40: '#3730a3',
           primary20: '#312e81',
-          accent: '#06b6d4',
-          bg: '#0f172a',
-          surface: '#1e293b',
-          border: '#334155',
-          text: '#f8fafc',
-          grey100: '#f1f5f9',
-          grey80: '#cbd5e1',
-          grey60: '#94a3b8',
-          grey40: '#64748b'
+          accent: '#06b6d4'
         }
       }
     },
