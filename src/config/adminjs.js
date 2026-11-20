@@ -5,6 +5,7 @@
 
 'use strict';
 
+const path = require('path');
 const bcrypt = require('bcryptjs');
 const MongoStore = require('connect-mongo');
 
@@ -34,6 +35,13 @@ const {
 async function setupAdminJS() {
   const AdminJSModule = await import('adminjs');
   const AdminJS = AdminJSModule.default || AdminJSModule;
+  const ComponentLoader = AdminJSModule.ComponentLoader;
+
+  const componentLoader = new ComponentLoader();
+  const ContechDashboard = componentLoader.add(
+    'ContechDashboard',
+    path.join(__dirname, '..', 'admin', 'components', 'Dashboard')
+  );
 
   const AdminJSMongooseModule = await import('@adminjs/mongoose');
   const AdminJSMongoose = AdminJSMongooseModule.default || AdminJSMongooseModule;
@@ -48,6 +56,7 @@ async function setupAdminJS() {
       companyName: 'Contech IoT Admin',
       logo: false,
       withMadeWithLove: false,
+      favicon: '/favicon.png',
       // Keep the Contech accent colours, but leave AdminJS's default
       // backgrounds and text colours alone. Overriding only `bg`/`surface`
       // left `container` and `sidebar` white while `text` was near-white,
@@ -63,11 +72,94 @@ async function setupAdminJS() {
         }
       }
     },
+    componentLoader,
+    dashboard: {
+      component: ContechDashboard,
+      handler: async () => {
+        const [
+          users,
+          apartments,
+          rooms,
+          devices,
+          onlineDevices,
+          tasks,
+          subscriptions,
+          activeSubscriptions,
+          payments,
+          images,
+          recentUsers,
+          recentActivity
+        ] = await Promise.all([
+          User.countDocuments(),
+          Apartment.countDocuments(),
+          Room.countDocuments(),
+          Device.countDocuments(),
+          Device.countDocuments({ isOnline: true }),
+          Task.countDocuments(),
+          Subscription.countDocuments(),
+          Subscription.countDocuments({ status: 'active' }),
+          Payment.countDocuments(),
+          Image.countDocuments(),
+          User.find().sort({ _id: -1 }).limit(5).select('name email role active').lean(),
+          AdminActivityLog.find()
+            .sort({ timestamp: -1 })
+            .limit(5)
+            .populate('admin', 'name email')
+            .lean()
+        ]);
+
+        return {
+          generatedAt: new Date().toISOString(),
+          stats: {
+            users,
+            apartments,
+            rooms,
+            devices,
+            onlineDevices,
+            tasks,
+            subscriptions,
+            activeSubscriptions,
+            payments,
+            images
+          },
+          recentUsers,
+          recentActivity: recentActivity.map((entry) => ({
+            _id: String(entry._id),
+            action: entry.action,
+            details: entry.details || '',
+            timestamp: entry.timestamp,
+            admin: entry.admin
+              ? { name: entry.admin.name, email: entry.admin.email }
+              : null
+          })),
+          system: {
+            node: process.version,
+            uptimeSeconds: Math.floor(process.uptime()),
+            memoryMB: Math.round(process.memoryUsage().rss / 1024 / 1024),
+            mongo: ['disconnected', 'connected', 'connecting', 'disconnecting'][User.db.readyState] || 'unknown'
+          }
+        };
+      }
+    },
+    locale: {
+      language: 'en',
+      translations: {
+        en: {
+          components: {
+            Login: {
+              welcomeHeader: 'Contech IoT',
+              welcomeMessage: 'Smart home automation control panel. Sign in to manage users, devices, automation, and subscriptions.'
+            }
+          }
+        }
+      }
+    },
     resources: [
       {
         resource: User,
         options: {
           navigation: { name: 'User & Access', icon: 'User' },
+          listProperties: ['email', 'name', 'role', 'active', 'emailActivated', 'createdAt'],
           properties: {
             password: { isVisible: { list: false, edit: true, filter: false, show: false } }
           }
@@ -76,93 +168,113 @@ async function setupAdminJS() {
       {
         resource: Apartment,
         options: {
-          navigation: { name: 'Smart Home', icon: 'Home' }
+          navigation: { name: 'Smart Home', icon: 'Home' },
+          listProperties: ['name', 'creator', 'rooms', 'createdAt']
         }
       },
       {
         resource: Room,
         options: {
-          navigation: { name: 'Smart Home', icon: 'Grid' }
+          navigation: { name: 'Smart Home', icon: 'Grid' },
+          listProperties: ['name', 'type', 'apartment', 'creator', 'esp_component_connected', 'createdAt']
         }
       },
       {
         resource: Device,
         options: {
           navigation: { name: 'Smart Home', icon: 'Cpu' },
-          listProperties: ['_id', 'name', 'type', 'status', 'isOnline', 'order', 'room']
+          listProperties: ['name', 'type', 'status', 'isOnline', 'room']
         }
       },
       {
         resource: Task,
         options: {
           navigation: { name: 'Smart Home', icon: 'Clock' },
-          listProperties: ['_id', 'name', 'status', 'nextExecution', 'timezone', 'device', 'creator']
+          listProperties: ['name', 'status', 'nextExecution', 'timezone', 'device', 'creator']
         }
       },
       {
         resource: SubscriptionLimits,
         options: {
-          navigation: { name: 'Subscriptions', icon: 'Layers' }
+          navigation: { name: 'Subscriptions', icon: 'Layers' },
+          listProperties: ['planName', 'isActive', 'description', 'lastUpdated']
         }
       },
       {
         resource: SubscriptionPlan,
         options: {
-          navigation: { name: 'Subscriptions', icon: 'Tag' }
+          navigation: { name: 'Subscriptions', icon: 'Tag' },
+          listProperties: ['name', 'price', 'billingCycle', 'status', 'trialPeriod']
         }
       },
       {
         resource: Subscription,
         options: {
-          navigation: { name: 'Subscriptions', icon: 'CalendarCheck' }
+          navigation: { name: 'Subscriptions', icon: 'Calendar' },
+          listProperties: ['user', 'subscriptionPlan', 'status', 'startDate', 'renewalDate', 'autoRenew']
         }
       },
       {
         resource: Payment,
         options: {
-          navigation: { name: 'Subscriptions', icon: 'CurrencyDollar' }
+          navigation: { name: 'Subscriptions', icon: 'DollarSign' },
+          listProperties: ['user', 'amount', 'currency', 'paymentStatus', 'paymentMethod', 'createdAt']
         }
       },
       {
         resource: Invoice,
         options: {
-          navigation: { name: 'Subscriptions', icon: 'Receipt' }
+          navigation: { name: 'Subscriptions', icon: 'FileText' },
+          listProperties: ['user', 'amount', 'currency', 'status', 'issueDate']
         }
       },
       {
         resource: Coupon,
         options: {
-          navigation: { name: 'Subscriptions', icon: 'Ticket' }
+          navigation: { name: 'Subscriptions', icon: 'Percent' },
+          listProperties: ['code', 'discountType', 'discountValue', 'expirationDate', 'usedCount']
         }
       },
       {
         resource: Feature,
         options: {
-          navigation: { name: 'Subscriptions', icon: 'List' }
+          navigation: { name: 'Subscriptions', icon: 'List' },
+          listProperties: ['name', 'description']
         }
       },
       {
         resource: AdminActivityLog,
         options: {
-          navigation: { name: 'Subscriptions', icon: 'ClipboardList' }
+          navigation: { name: 'System Management', icon: 'Clipboard' },
+          listProperties: ['admin', 'action', 'timestamp']
         }
       },
       {
         resource: AccessToken,
         options: {
-          navigation: { name: 'User & Access', icon: 'Key' }
+          navigation: { name: 'User & Access', icon: 'Key' },
+          listProperties: ['userId', 'clientId', 'scope', 'expiresAt', 'isRevoked', 'createdAt'],
+          properties: {
+            token: { isVisible: { list: false, show: false, edit: false, filter: false } },
+            refreshToken: { isVisible: { list: false, show: false, edit: false, filter: false } }
+          }
         }
       },
       {
         resource: AuthorizationCode,
         options: {
-          navigation: { name: 'User & Access', icon: 'Shield' }
+          navigation: { name: 'User & Access', icon: 'Shield' },
+          listProperties: ['userId', 'clientId', 'redirectUri', 'scope', 'expiresAt', 'createdAt'],
+          properties: {
+            code: { isVisible: { list: false, show: false, edit: false, filter: false } }
+          }
         }
       },
       {
         resource: Image,
         options: {
-          navigation: { name: 'System Management', icon: 'Image' }
+          navigation: { name: 'System Management', icon: 'Image' },
+          listProperties: ['type', 'title', 'url', 'isActive', 'createdAt']
         }
       }
     ]

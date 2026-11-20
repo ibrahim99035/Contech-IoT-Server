@@ -15,6 +15,7 @@ validateEnv();
 
 // ─── Core dependencies ─────────────────────────────────────────────────────
 const express = require('express');
+const path = require('path');
 const crypto = require('crypto');
 const cors = require('cors');
 const helmet = require('helmet');
@@ -168,6 +169,11 @@ async function startServer() {
     app.use('/admin/dashboard/tasks', taskAdminRoutes);
     app.use('/admin/dashboard/subscription-limits', limitsRoutes);
     app.use('/admin/dashboard/background-imgs-set', imageRoutes);
+
+    // Serve the Contech favicon so browsers do not request a missing file.
+    app.get(['/favicon.ico', '/favicon.png'], (req, res) => {
+      res.sendFile(path.join(__dirname, 'public', 'favicon.png'));
+    });
 
     // Setup AdminJS Dashboard (catch-all for the rest of /admin)
     try {
