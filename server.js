@@ -23,6 +23,7 @@ const socketIo = require('socket.io');
 
 // ─── Internal modules ──────────────────────────────────────────────────────
 const logger = require('./src/config/logger');
+const { metricsMiddleware, metricsHandler } = require('./src/config/metrics');
 const connectDB = require('./src/config/db');
 
 const { errorHandler } = require('./src/middleware/errorHandler');
@@ -140,6 +141,9 @@ async function startServer() {
     // Request logging (structured, request-id aware)
     app.use(requestLogger);
 
+    // Prometheus metrics (scraped internally by Vector)
+    app.use(metricsMiddleware);
+
     // ─── Swagger API Documentation ──────────────────────────────────────
     setupSwagger(app);
     logger.info('Swagger API Documentation mounted at /api-docs');
@@ -173,6 +177,11 @@ async function startServer() {
     } catch (adminErr) {
       logger.error('Failed to mount AdminJS Dashboard', { error: adminErr.message });
     }
+
+    // ─── Metrics ───────────────────────────────────────────────────────
+    // Private endpoint: nginx denies /metrics publicly; Vector scrapes it over
+    // the Docker network.
+    app.get('/metrics', metricsHandler);
 
     // ─── Health Checks ──────────────────────────────────────────────────
     // Liveness: the process is up. Does NOT assert dependencies.
