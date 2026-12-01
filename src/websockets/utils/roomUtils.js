@@ -22,9 +22,27 @@ async function joinUserRooms(io, socket) {
     });
     
     logger.info(`User ${socket.user.name} joined ${rooms.length} room channels`);
+    return rooms;
   } catch (error) {
     logger.error('Error joining room channels:', error);
+    return [];
   }
+}
+
+/**
+ * Send the current ESP status for every room the socket belongs to.
+ * This gives clients an initial snapshot instead of making them poll.
+ * @param {Object} socket - Socket with an authenticated user
+ * @param {Array} rooms - Room documents returned by joinUserRooms
+ */
+function emitRoomEspStatuses(socket, rooms = []) {
+  rooms.forEach((room) => {
+    socket.emit('room-esp-status-updated', {
+      roomId: room._id,
+      espConnected: Boolean(room.esp_component_connected),
+      timestamp: new Date()
+    });
+  });
 }
 
 /**
@@ -39,5 +57,6 @@ function checkRoomAccess(room, userId) {
 
 module.exports = {
   joinUserRooms,
+  emitRoomEspStatuses,
   checkRoomAccess
 };

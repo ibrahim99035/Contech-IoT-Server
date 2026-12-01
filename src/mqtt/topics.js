@@ -11,7 +11,8 @@ const SUBSCRIPTIONS = [
   { topic: 'home-automation/room/+/state', description: 'room state topics' },
   { topic: 'home-automation/esp/+/compact-state', description: 'ESP compact state topics' },
   { topic: 'home-automation/esp/+/auth', description: 'ESP auth topics' },
-  { topic: 'home-automation/esp/+/disconnect', description: 'ESP disconnect topics' }
+  { topic: 'home-automation/esp/+/disconnect', description: 'ESP disconnect topics' },
+  { topic: 'contech/presence/esp/+', description: 'broker ESP presence topics' }
 ];
 
 // Outbound topic builders
@@ -33,7 +34,8 @@ const ROUTE_PATTERNS = {
   'room-state': /^home-automation\/room\/([^/]+)\/state$/,
   'esp-compact-state': /^home-automation\/esp\/([^/]+)\/compact-state$/,
   'esp-auth': /^home-automation\/esp\/([^/]+)\/auth$/,
-  'esp-disconnect': /^home-automation\/esp\/([^/]+)\/disconnect$/
+  'esp-disconnect': /^home-automation\/esp\/([^/]+)\/disconnect$/,
+  'esp-presence': /^contech\/presence\/esp\/([^/]+)$/
 };
 
 /**

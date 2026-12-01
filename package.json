@@ -57,8 +57,12 @@
     "seed:limits": "node src/scripts/seedSubscriptionLimits.js",
     "test": "node test/run-rest.js",
     "test:sockets": "node test/run-sockets.js",
+    "test:timer": "node test/run-timer-status.js",
+    "test:presence": "node test/run-presence.js",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
-    "fix:room-esp-index": "node src/scripts/fixRoomEspIdIndex.js"
+    "fix:room-esp-index": "node src/scripts/fixRoomEspIdIndex.js",
+    "fix:device-component-index": "node src/scripts/fixDeviceComponentNumberIndex.js",
+    "cleanup:completed-once-tasks": "node src/scripts/cleanupCompletedOnceTasks.js"
   }
 }

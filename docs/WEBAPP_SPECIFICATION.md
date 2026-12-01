@@ -552,7 +552,10 @@ All namespaces are Socket.IO v4 namespaces on the same HTTP server (default port
 
 #### `/ws/user` — End User (mobile/web)
 
-Auto-joins socket room `device:<deviceId>` for every device the user can access.
+Auto-joins socket room `device:<deviceId>` for every device the user can access,
+`room:<roomId>` for every room the user can access, and the personal room
+`user:<userId>` used for task notifications. On connection the server emits an
+initial `room-esp-status-updated` snapshot for each room.
 
 | Direction | Event | Payload | Notes |
 |---|---|---|---|
@@ -567,7 +570,8 @@ Auto-joins socket room `device:<deviceId>` for every device the user can access.
 | ⬇ recv | `device-esp-status-response` | `{ deviceId, roomId, roomName, espConnected, timestamp }` | |
 | ⬇ recv | `mqtt-state-update-sent` | `{ deviceId, state }` | Ack for `update-state-mqtt` |
 | ⬇ recv | `mqtt-room-update-sent` | `{ roomId, updatesCount }` | Ack for `update-room-devices-mqtt` |
-| ⬇ recv | `task-update` | `{ taskId, status: "executed"\|"failed", message, device?, action? }` | Task notifications (room `user:<creatorId>`) |
+| ⬇ recv | `task-update` | `{ taskId, status: "executed"\|"failed", message, device?, action?, deleted }` | Task notifications (room `user:<creatorId>`). A successful one-time task is deleted after execution and `deleted` is `true`; remove it from the timer list immediately. |
+| ⬇ recv | `room-esp-status-updated` | `{ roomId, espConnected, timestamp }` | Initial snapshot and live ESP connect/disconnect notifications |
 | ⬇ recv | `error` | `{ message, error? }` | Any handler failure |
 
 #### `/ws/device` — IoT Device (ESP32/ESP8266)
@@ -610,7 +614,7 @@ Auto-joins socket room `room:<roomId>` for every room the user can access.
 | ⬇ recv | `user-rooms` | `{ rooms: [{ room: {...}, devices: [...] }] }` | |
 | ⬇ recv | `esp-status-response` | `{ roomId, espConnected, timestamp }` | |
 | ⬇ recv | `room-devices-updated` | `{ roomId, updates, updatedBy, userId }` | Broadcasts to room members |
-| ⬇ recv | `room-esp-status-updated` | `{ roomId, espConnected }` | ESP connect/disconnect notifications (emitted by `mqttBroker.updateRoomEspStatus`) |
+| ⬇ recv | `room-esp-status-updated` | `{ roomId, espConnected, timestamp }` | Initial snapshot and live ESP connect/disconnect notifications (emitted by `mqttBroker.updateRoomEspStatus`) |
 | ⬇ recv | `error` | `{ message }` | |
 
 #### `/ws/mqtt-bridge` — MQTT Bridge Device
@@ -646,6 +650,7 @@ to `MQTT_BROKER_URL`; the embedded Aedes broker is used in the test harness).
 | `home-automation/esp/{espId}/compact-state` | ESP compact state report | `"21"` = device order 2 is on, `"30"` = order 3 is off |
 | `home-automation/esp/{espId}/auth` | ESP auth request | `{ "roomId", "roomPassword"? }` |
 | `home-automation/esp/{espId}/disconnect` | ESP disconnect notice | — |
+| `contech/presence/esp/{espId}` | Broker-side ESP presence (retained) | `{ "online", "espId", "clientId", "roomId", "reason", "source" }` |
 
 #### Topics the server publishes to
 
@@ -660,6 +665,36 @@ to `MQTT_BROKER_URL`; the embedded Aedes broker is used in the test harness).
 | `home-automation/esp/room/{roomId}/state-update` (QoS 1) | Single-device update for ESPs in a room | `{ deviceId, deviceOrder, state, compactState: "{order}{1\|0}", timestamp }` |
 | `home-automation/esp/room/{roomId}/bulk-update` (QoS 1) | Bulk room update for ESPs | `{ roomId, updates: [{ deviceId, deviceOrder, state, compactState }], timestamp }` |
 | `home-automation/esp/room/{roomId}/task-update` (QoS 1) | Task notification for ESPs in a room | `{ taskId, deviceId, deviceOrder, status, message, timestamp }` |
+
+#### ESP presence without firmware changes
+
+The server is an MQTT client, so it does not receive a broker disconnect event
+for another client. To detect an ESP that loses power or network without waiting
+for the ESP to publish its own disconnect message, the Compose broker is built
+from `mosquitto/Dockerfile` and loads `mosquitto/plugins/contech_presence.c`.
+
+The plugin watches `home-automation/esp/{espId}/auth`, remembers which MQTT
+`clientId` belongs to that ESP, and publishes a retained event on
+`contech/presence/esp/{espId}` when the auth request arrives and when the broker
+disconnects that client. The API subscribes to that topic and calls
+`updateRoomEspStatus()`:
+
+- `online: true` adds the ESP to the room's live connection set and sets
+  `Room.esp_component_connected = true`.
+- `online: false` removes the ESP; the room goes offline only when no other ESP
+  remains connected.
+- Events are retained, so after an API restart the broker replays the current
+  state instead of leaving a stale "connected" room.
+- `updateRoomEspStatus()` is idempotent: the auth path, the explicit
+  `esp/{espId}/disconnect` path and the presence plugin can all report the same
+  transition without emitting duplicate `room-esp-status-updated` events.
+
+The app must treat `room-esp-status-updated` as authoritative and show the
+room's ESP as offline when `espConnected` is `false`. Abrupt network loss is
+noticed after the broker's MQTT keepalive timeout (roughly `keepalive × 1.5`);
+the firmware must use a non-zero keepalive or the broker has no way to detect a
+silently dead client. The presence plugin logs a warning when it sees
+`keepalive = 0`.
 
 #### Message flow examples
 

@@ -12,6 +12,33 @@ const { updateRoomEspStatus } = require('./roomHandler');
 const logger = require('../../config/logger');
 
 /**
+ * The broker presence plugin publishes "online" as soon as it sees the auth
+ * request, before this handler has validated the room password. If validation
+ * fails, undo that optimistic presence so a room with a bad password does not
+ * stay marked connected. A different already-authenticated ESP in the same
+ * room keeps the room online.
+ */
+async function clearFailedAuthPresence(espId, roomId) {
+  if (!roomId) return;
+
+  const id = String(roomId);
+  const mapping = espRoomMappings.get(espId);
+  // A failed attempt against the room this ESP is already authenticated to
+  // does not invalidate the existing live session. A failed attempt against a
+  // different room should still remove the optimistic presence from that room.
+  if (mapping && String(mapping.roomId) === id) return;
+
+  const connections = roomEspConnections.get(id);
+  if (!connections) return;
+
+  connections.delete(espId);
+  if (connections.size === 0) {
+    roomEspConnections.delete(id);
+    await updateRoomEspStatus(id, false);
+  }
+}
+
+/**
  * Handle an ESP authentication request.
  * ESP sends: { roomId, roomPassword }
  * @param {string} espId
@@ -32,10 +59,12 @@ async function handleEspAuthMessage(espId, payload) {
 
     if (room.roomPassword) {
       if (!roomPassword) {
+        await clearFailedAuthPresence(espId, roomId);
         return publishEspAuthResponse(espId, { success: false, error: 'Room password required' });
       }
       const isMatch = await room.matchRoomPassword(roomPassword);
       if (!isMatch) {
+        await clearFailedAuthPresence(espId, roomId);
         return publishEspAuthResponse(espId, { success: false, error: 'Invalid room password' });
       }
     }

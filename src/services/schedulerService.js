@@ -11,6 +11,7 @@ const Task = require('../models/Task');
 const Device = require('../models/Device');
 const User = require('../models/User');
 const taskEvents = require('../websockets/taskEventEmitter');
+const { deleteTaskRecord } = require('./taskService');
 const { getRedisConnectionOptions } = require('../config/redis');
 const { sendEmail } = require('../utils/emailService');
 const logger = require('../config/logger');
@@ -275,6 +276,15 @@ class TaskSchedulerService {
         return;
       }
 
+      const isOneTime = (task.schedule?.recurrence?.type || 'once') === 'once';
+      const eventTask = {
+        _id: task._id.toString(),
+        name: task.name,
+        device: task.device ? { _id: task.device._id.toString(), name: task.device.name } : null,
+        creator: task.creator ? { _id: task.creator._id.toString(), name: task.creator.name } : null,
+        action: task.action
+      };
+
       // Check pre-execution conditions
       if (task.conditions && task.conditions.length > 0) {
         const conditionsMet = await this.checkConditions(task);
@@ -287,23 +297,33 @@ class TaskSchedulerService {
             message: 'Execution conditions not met'
           });
 
-          taskEvents.emit('task-failed', {
-            taskId: task._id.toString(),
-            name: task.name,
-            device: task.device ? { _id: task.device._id.toString(), name: task.device.name } : null,
-            creator: task.creator ? { _id: task.creator._id.toString(), name: task.creator.name } : null,
-            message: 'Task skipped: Conditions not met'
-          });
+          if (isOneTime) {
+            task.status = 'failed';
+            task.nextExecution = null;
+            await task.save();
+          } else {
+            task.updateNextExecution();
+            await task.save();
 
-          task.updateNextExecution();
-          await task.save();
-
-          if (task.nextExecution && task.status === 'active') {
-            await this.scheduleTask(task);
+            if (task.nextExecution && task.status === 'active') {
+              await this.scheduleTask(task);
+            }
           }
+
+          taskEvents.emit('task-failed', {
+            ...eventTask,
+            taskId: eventTask._id,
+            message: 'Task skipped: Conditions not met',
+            deleted: false,
+            terminal: isOneTime
+          }, 'Task skipped: Conditions not met');
+
           return;
         }
       }
+
+      let executionSucceeded = false;
+      let failureMessage = null;
 
       // Perform device action
       try {
@@ -317,18 +337,13 @@ class TaskSchedulerService {
           message: `Successfully executed action: ${task.action.type} = ${task.action.value}`
         });
 
-        taskEvents.emit('task-executed', {
-          _id: task._id.toString(),
-          name: task.name,
-          device: task.device ? { _id: task.device._id.toString(), name: task.device.name } : null,
-          creator: task.creator ? { _id: task.creator._id.toString(), name: task.creator.name } : null,
-          action: task.action
-        });
+        executionSucceeded = true;
 
         // Send success notification if enabled
         await this.sendNotification(task, 'success');
 
       } catch (execError) {
+        failureMessage = `Task execution failed: ${execError.message}`;
         logger.error(`Task action execution failed`, { taskId, error: execError.message });
 
         task.executionHistory.push({
@@ -337,30 +352,53 @@ class TaskSchedulerService {
           message: `Error: ${execError.message}`
         });
 
-        taskEvents.emit('task-failed', {
-          taskId: task._id.toString(),
-          name: task.name,
-          device: task.device ? { _id: task.device._id.toString(), name: task.device.name } : null,
-          creator: task.creator ? { _id: task.creator._id.toString(), name: task.creator.name } : null,
-          message: `Task execution failed: ${execError.message}`
-        });
-
         if (task.notifications?.onFailure) {
           await this.sendNotification(task, 'failure', execError.message);
         }
       }
 
-      // Update task status and next execution
       task.lastExecuted = new Date();
 
-      if (task.schedule.recurrence.type === 'once') {
-        task.status = 'completed';
-        task.nextExecution = null;
+      if (executionSucceeded) {
+        taskEvents.emit('task-executed', {
+          ...eventTask,
+          deleted: isOneTime
+        });
       } else {
-        task.updateNextExecution();
-        if (!task.nextExecution) {
-          task.status = 'completed';
+        taskEvents.emit('task-failed', {
+          ...eventTask,
+          taskId: eventTask._id,
+          message: failureMessage,
+          deleted: false,
+          terminal: isOneTime
+        }, failureMessage);
+      }
+
+      if (isOneTime) {
+        if (executionSucceeded) {
+          try {
+            await deleteTaskRecord(task._id, { pullFromDevice: true });
+          } catch (deleteError) {
+            logger.error('Failed to delete completed one-time task; marking it completed instead', {
+              taskId,
+              error: deleteError.message
+            });
+            task.status = 'completed';
+            task.nextExecution = null;
+            await task.save();
+          }
+        } else {
+          task.status = 'failed';
+          task.nextExecution = null;
+          await task.save();
         }
+        return;
+      }
+
+      // Update task status and next execution for recurring tasks
+      task.updateNextExecution();
+      if (!task.nextExecution) {
+        task.status = 'completed';
       }
 
       await task.save();

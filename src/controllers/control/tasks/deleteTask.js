@@ -1,6 +1,7 @@
 const logger = require('../../../config/logger');
 const Task = require('../../../models/Task');
 const Device = require('../../../models/Device');
+const { deleteTaskRecord } = require('../../../services/taskService');
 const mongoose = require('mongoose');
 
 /**
@@ -48,14 +49,7 @@ exports.deleteTask = async (req, res) => {
             return res.status(403).json({ error: 'Unauthorized: You cannot delete this task' });
         }
 
-        const taskScheduler = require('../../../schedualr');
-        await taskScheduler.unscheduleTask(taskId);
-
-        // 🚀 Delete task
-        await Task.deleteOne({ _id: taskId });
-
-        // 🔄 Remove task reference from the Device model
-        await Device.updateOne({ _id: device._id }, { $pull: { tasks: taskId } });
+        await deleteTaskRecord(taskId, { unschedule: true, pullFromDevice: true });
 
         res.status(200).json({ message: 'Task deleted successfully' });
     } catch (error) {

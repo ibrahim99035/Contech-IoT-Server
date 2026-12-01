@@ -83,15 +83,6 @@ exports.createDevice = async (req, res) => {
         .createHash('sha256')
         .update(req.body.componentNumber.trim())
         .digest('hex');
-      const taken = await Device.findOne({ componentNumber: hashed });
-      if (taken) {
-        if (session) { session.endSession(); }
-        return res.status(409).json({
-          success: false,
-          message: 'Component number is already assigned to another device',
-          code: 'DUPLICATE_COMPONENT_NUMBER'
-        });
-      }
       deviceData.componentNumber = hashed;
     } else {
       delete deviceData.componentNumber;

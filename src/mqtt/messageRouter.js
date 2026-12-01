@@ -7,6 +7,7 @@ const { matchTopic } = require('./topics');
 const deviceHandler = require('./handlers/deviceHandler');
 const roomHandler = require('./handlers/roomHandler');
 const espHandler = require('./handlers/espHandler');
+const presenceHandler = require('./handlers/presenceHandler');
 const logger = require('../config/logger');
 
 /**
@@ -50,6 +51,9 @@ async function handleMessage(topic, message) {
         break;
       case 'esp-disconnect':
         await espHandler.handleEspDisconnection(route.id);
+        break;
+      case 'esp-presence':
+        await presenceHandler.handleEspPresenceMessage(route.id, payload);
         break;
       default:
         break;

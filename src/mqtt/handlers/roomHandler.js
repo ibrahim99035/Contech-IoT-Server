@@ -88,18 +88,43 @@ async function handleRoomStateMessage(roomId, payload) {
  * @param {boolean} isConnected
  */
 async function updateRoomEspStatus(roomId, isConnected) {
-  try {
-    await Room.findByIdAndUpdate(roomId, { esp_component_connected: isConnected });
+  const nextStatus = Boolean(isConnected);
 
-    if (context.io && context.io.of('/ws/room-user')) {
-      context.io.of('/ws/room-user').to(`room:${roomId}`).emit('room-esp-status-updated', {
-        roomId,
-        espConnected: isConnected,
-        timestamp: new Date()
-      });
+  try {
+    // Both the ESP auth/disconnect topics and the broker presence plugin can
+    // report the same transition. Update atomically only when the stored value
+    // actually changes, so a duplicate report does not produce a duplicate
+    // socket event.
+    const room = await Room.findOneAndUpdate(
+      { _id: roomId, esp_component_connected: { $ne: nextStatus } },
+      { $set: { esp_component_connected: nextStatus } },
+      { new: true }
+    );
+
+    if (!room) {
+      const exists = await Room.exists({ _id: roomId });
+      if (!exists) {
+        logger.warn('Cannot update ESP status for unknown room', { roomId });
+      } else {
+        logger.debug('Room ESP status already up to date', { roomId, isConnected: nextStatus });
+      }
+      return;
     }
 
-    logger.debug('Room ESP connection status updated', { roomId, isConnected });
+    if (context.io) {
+      const payload = {
+        roomId,
+        espConnected: nextStatus,
+        timestamp: new Date()
+      };
+
+      // Keep the existing room namespace contract and also notify /ws/user,
+      // which is the namespace used by the main app socket.
+      context.io.of('/ws/room-user').to(`room:${roomId}`).emit('room-esp-status-updated', payload);
+      context.io.of('/ws/user').to(`room:${roomId}`).emit('room-esp-status-updated', payload);
+    }
+
+    logger.debug('Room ESP connection status updated', { roomId, isConnected: nextStatus });
   } catch (error) {
     logger.error('Error updating room ESP status', { roomId, error: error.message });
   }

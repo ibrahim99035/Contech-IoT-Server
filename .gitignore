@@ -21,12 +21,22 @@ Thumbs.db
 # AdminJS runtime-generated bundles
 .adminjs/
 
+# Local-only demo applications (never commit)
+dev-local/
+
+# ESP firmware secrets (if a sketch is moved out of dev-local/)
+firmware/**/secrets.h
+
 # Runtime secrets & TLS material (never commit)
 nginx/ssl/*.pem
 mosquitto/config/passwd
+mosquitto/config/passwd.bak.*
 mosquitto/certs/
 
 # Docker volumes (local)
 mongodb/
 mosquitto/data/
 mosquitto/logs/
+
+# Compiled Mosquitto plugin (built inside the Docker image)
+mosquitto/plugins/*.so

@@ -10,7 +10,7 @@ const deviceSchema = new mongoose.Schema({
   users: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }], // Users with access
   tasks: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Task' }], // Tasks related to this device
   creator: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true }, // Creator of the device
-  componentNumber: { type: String, required: true, unique: true }, // Unique hashed password
+  componentNumber: { type: String, required: true }, // Hashed device credential
   activated: { type: Boolean, default: true }, // Activation flag, default true
   order: { type: Number, min: 1, max: 6, required: true }, // Order within the room - required from user
   

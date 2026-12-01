@@ -174,7 +174,7 @@ async function main() {
     name: 'API Probe Device', type: 'Light', order: 5, room: room._id,
     componentNumber: 'PLAINTEXT-SERIAL-123',
   }, token);
-  const apiId = apiDev.body && apiDev.body.data && apiDev.body.data._id;
+  const apiId = apiDev.body && apiDev.body.data && apiDev.body.data.device && apiDev.body.data.device._id;
   record('device: API create accepts a plaintext componentNumber', apiDev.statusCode === 201,
     `-> ${apiDev.statusCode} ${JSON.stringify(apiDev.body).slice(0, 110)}`);
   if (apiId) {
@@ -186,7 +186,7 @@ async function main() {
       name: 'API Probe Device 2', type: 'Light', order: 6, room: room._id,
       componentNumber: 'PLAINTEXT-SERIAL-123',
     }, token);
-    record('device: API rejects a duplicate serial with 409', dup.statusCode === 409, `-> ${dup.statusCode}`);
+    record('device: API allows a duplicate serial', dup.statusCode === 201, `-> ${dup.statusCode}`);
   }
   const probeConn = await connect('/ws/device', { componentNumber: 'PLAINTEXT-SERIAL-123' });
   record('device: ESP can authenticate with the serial given at create time',

@@ -105,7 +105,10 @@ services:
 
   # Mosquitto MQTT Broker
   mqtt-broker:
-    image: eclipse-mosquitto:2.0.18
+    build:
+      context: ./mosquitto
+      dockerfile: Dockerfile
+    image: contech-mosquitto:2.0.18
     container_name: contech-mqtt
     restart: unless-stopped
     mem_limit: 128m

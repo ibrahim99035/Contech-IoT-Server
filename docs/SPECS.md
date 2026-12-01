@@ -64,6 +64,7 @@ public API so all existing importers are unchanged.
 | `handlers/deviceHandler.js` | Device state / status messages |
 | `handlers/roomHandler.js` | Room state messages + `updateRoomEspStatus` |
 | `handlers/espHandler.js` | ESP auth, compact-state, disconnect, room subscribe |
+| `handlers/presenceHandler.js` | Broker presence events (`contech/presence/esp/+`) -> room ESP status |
 | `publishers/espPublisher.js` | ESP auth/compact responses + room state/task updates |
 | `publishers/devicePublisher.js` | Device / room state publish (user-initiated) |
 

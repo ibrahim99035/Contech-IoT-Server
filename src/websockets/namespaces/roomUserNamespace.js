@@ -1,7 +1,7 @@
 const jwt = require('jsonwebtoken');
 const User = require('../../models/User');
 const roomUserHandlers = require('../handlers/roomUserHandlers');
-const { joinUserRooms } = require('../utils/roomUtils');
+const { joinUserRooms, emitRoomEspStatuses } = require('../utils/roomUtils');
 const logger = require('../../config/logger');
 
 module.exports = (io) => {
@@ -38,11 +38,18 @@ module.exports = (io) => {
   roomUserNamespace.on('connection', (socket) => {
     logger.info(`WebSocket user connected to room namespace`, { socketId: socket.id, userId: socket.user._id });
 
-    // Join rooms for each room the user has access to
-    joinUserRooms(io, socket);
-
-    // Register event handlers
+    // Register event handlers immediately; room joins can finish in background.
     roomUserHandlers.registerHandlers(io, socket);
+
+    // Join room channels and send the current ESP snapshot.
+    joinUserRooms(io, socket).then((rooms) => {
+      emitRoomEspStatuses(socket, rooms);
+    }).catch((error) => {
+      logger.error('Error initializing room-user socket rooms', {
+        socketId: socket.id,
+        error: error.message
+      });
+    });
 
     // Allow users to request current ESP status for their rooms
     socket.on('get-esp-status', async (data) => {

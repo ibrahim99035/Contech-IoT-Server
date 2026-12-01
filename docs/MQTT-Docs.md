@@ -112,6 +112,10 @@ mqtt.removeEspRoomMapping('esp-789');
 
 ## Topic Structure
 
+Most device/room topics use the `home-automation/` prefix. The
+`contech/presence/...` topics below are internal broker-generated events, not
+messages that device firmware publishes.
+
 ### Device Topics
 - `home-automation/{deviceId}/state` - Device state updates
 - `home-automation/{deviceId}/status` - Device connection status
@@ -125,7 +129,39 @@ mqtt.removeEspRoomMapping('esp-789');
 - `home-automation/esp/{espId}/auth/response` - Authentication responses
 - `home-automation/esp/{espId}/compact-state` - Compact state updates
 - `home-automation/esp/{espId}/compact-state/response` - State responses
-- `home-automation/esp/{espId}/disconnect` - Disconnect notifications
+- `home-automation/esp/{espId}/disconnect` - Disconnect notifications. The ESP should configure this topic as its MQTT Last Will so power loss or network drops also mark the room offline.
+- `contech/presence/esp/{espId}` - Retained broker-generated presence (`online: true|false`). The API uses this to detect abrupt disconnects even when the ESP firmware does not publish a Last Will.
+
+### Broker Presence Plugin
+
+The Compose broker is built from `mosquitto/Dockerfile` and loads
+`mosquitto/plugins/contech_presence.c`. The plugin learns the ESP/client mapping
+from the normal auth publish and uses Mosquitto's disconnect event, so no
+firmware change is required:
+
+```json
+{
+  "online": false,
+  "espId": "esp-123",
+  "clientId": "esp-client-123",
+  "roomId": "room-id",
+  "reason": -1,
+  "timestamp": 1730000000,
+  "source": "mqtt-broker"
+}
+```
+
+The API subscribes to `contech/presence/esp/+`. Presence is retained, so a
+server restart receives the latest state for every ESP. Abrupt network loss is
+detected after the MQTT keepalive timeout; configure a non-zero keepalive on the
+ESP (for example `keepAlive(30)`) for detection within roughly 45 seconds.
+
+Build/restart the broker after pulling these changes:
+
+```bash
+docker compose build mqtt-broker
+docker compose up -d mqtt-broker
+```
 
 ### ESP Room Topics
 - `home-automation/esp/room/{roomId}/state-update` - Individual device updates

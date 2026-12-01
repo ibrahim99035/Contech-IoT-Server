@@ -1,7 +1,6 @@
 const crypto = require('crypto');
 const Device = require('../../models/Device');
 const deviceHandlers = require('../handlers/deviceHandlers');
-const taskHandlers = require('../handlers/taskHandlers');
 const logger = require('../../config/logger');
 
 module.exports = (io) => {
@@ -45,9 +44,6 @@ module.exports = (io) => {
     
     // Register event handlers
     deviceHandlers.registerHandlers(io, socket);
-
-    // Register Task Handlers for device notifications
-    taskHandlers.registerTaskHandlers(io, socket);
     
     // Disconnect handler
     socket.on('disconnect', () => {

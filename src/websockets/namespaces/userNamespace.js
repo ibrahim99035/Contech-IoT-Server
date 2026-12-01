@@ -2,7 +2,7 @@ const jwt = require('jsonwebtoken');
 const User = require('../../models/User');
 const userHandlers = require('../handlers/userHandlers');
 const { joinUserDeviceRooms } = require('../utils/deviceRooms');
-const taskHandlers = require('../handlers/taskHandlers');
+const { joinUserRooms, emitRoomEspStatuses } = require('../utils/roomUtils');
 const logger = require('../../config/logger');
 
 module.exports = (io) => {
@@ -39,14 +39,24 @@ module.exports = (io) => {
   userNamespace.on('connection', (socket) => {
     logger.info(`WebSocket user connected`, { socketId: socket.id, userId: socket.user._id });
 
-    // Join rooms for each device the user has access to
-    joinUserDeviceRooms(io, socket);
+    // Personal room used by task notifications for this user.
+    socket.join(`user:${socket.user._id}`);
 
-    // Register event handlers
+    // Register event handlers immediately; room joins can finish in background.
     userHandlers.registerHandlers(io, socket);
 
-    // Register Task Handlers for user notifications
-    taskHandlers.registerTaskHandlers(io, socket);
+    // Join device rooms and room channels, then send the current ESP snapshot.
+    Promise.all([
+      joinUserDeviceRooms(io, socket),
+      joinUserRooms(io, socket)
+    ]).then(([, rooms]) => {
+      emitRoomEspStatuses(socket, rooms);
+    }).catch((error) => {
+      logger.error('Error initializing user socket rooms', {
+        socketId: socket.id,
+        error: error.message
+      });
+    });
 
     // Handle device ESP status requests
     socket.on('get-device-esp-status', async (data) => {

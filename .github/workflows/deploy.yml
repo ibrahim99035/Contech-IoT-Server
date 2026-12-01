@@ -45,17 +45,19 @@ jobs:
           bash scripts/provision-secrets.sh
           echo "[1b/6] Ensuring MongoDB backup cron..."
           bash scripts/install-backup-cron.sh
-          echo "[2/6] Tearing down stale stack (volumes preserved)..."
+          echo "[2/6] Pre-building MQTT broker with presence plugin..."
+          $COMPOSE build mqtt-broker
+          echo "[3/6] Tearing down stale stack (volumes preserved)..."
           $COMPOSE down -t 5 || echo "no compose project to tear down"
-          echo "[3/6] Pulling published GHCR image..."
+          echo "[4/6] Pulling published GHCR image..."
           if $COMPOSE pull api 2>&1; then
-            echo "[4/6] Published image pulled - starting full stack..."
+            echo "[5/6] Published image pulled - starting full stack..."
             $COMPOSE up -d
           else
-            echo "[4/6] Pull failed - building api locally..."
+            echo "[5/6] Pull failed - building api locally..."
             $COMPOSE up -d --build
           fi
-          echo "[5/6] Waiting for the api to become healthy..."
+          echo "[6/6] Waiting for the api to become healthy..."
           HEALTHY=0
           for i in $(seq 1 30); do
             STATE=$(docker inspect contech-api --format '{{.State.Health.Status}}' 2>/dev/null || echo starting)
@@ -68,7 +70,7 @@ jobs:
             docker logs contech-api --tail 100
             exit 1
           fi
-          echo "[6/6] Readiness check (host)..."
+          echo "Readiness check (host)..."
           curl -f http://localhost:5000/health/ready
           echo "Gateway check (subscription plans)..."
           curl -sf https://api-bridge.contech-iot.com/api/subscription/plans -o /dev/null || echo "subscription plans check failed"

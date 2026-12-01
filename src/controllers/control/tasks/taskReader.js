@@ -3,6 +3,22 @@ const Device = require('../../../models/Device');
 const { ObjectId } = require('mongoose').Types;
 const logger = require('../../../config/logger');
 
+// Terminal tasks are history, not live timers. User-facing list endpoints hide
+// them unless the caller explicitly asks for history with ?includeTerminal=true.
+const TERMINAL_TASK_STATUSES = ['completed', 'failed', 'cancelled', 'canceled'];
+
+function includeTerminalTasks(req) {
+  const value = req.query?.includeTerminal;
+  return value === true || ['1', 'true', 'yes'].includes(String(value ?? '').toLowerCase());
+}
+
+function applyLiveTaskFilter(query, req) {
+  if (!includeTerminalTasks(req)) {
+    query.status = { $nin: TERMINAL_TASK_STATUSES };
+  }
+  return query;
+}
+
 exports.getTaskById = async (req, res) => {
   try {
     if (!req.user) {
@@ -59,7 +75,8 @@ exports.getMyTasks = async (req, res) => {
       return res.status(500).json({ error: 'Server misconfiguration: Task model not available' });
     }
 
-    const tasks = await Task.find({ creator: userId })
+    const query = applyLiveTaskFilter({ creator: userId }, req);
+    const tasks = await Task.find(query)
       .select('name device status nextExecution')
       .populate({
         path: 'device',
@@ -116,7 +133,8 @@ exports.getTasksByDevice = async (req, res) => {
       return res.status(403).json({ error: 'Access denied' });
     }
 
-    const tasks = await Task.find({ device: deviceId })
+    const query = applyLiveTaskFilter({ device: deviceId }, req);
+    const tasks = await Task.find(query)
       .populate('device', 'name')
       .populate('creator', 'name');
 
@@ -135,7 +153,8 @@ exports.getAssignedTasks = async (req, res) => {
 
     const userId = req.user._id;
 
-    const tasks = await Task.find({ 'notifications.recipients': userId })
+    const query = applyLiveTaskFilter({ 'notifications.recipients': userId }, req);
+    const tasks = await Task.find(query)
       .select('name device status nextExecution')
       .populate('device', 'name');
 
@@ -159,6 +178,8 @@ exports.getFilteredTasks = async (req, res) => {
 
     if (status) {
       query.status = status;
+    } else {
+      applyLiveTaskFilter(query, req);
     }
 
     if (startDate) {

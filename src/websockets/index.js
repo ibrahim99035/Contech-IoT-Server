@@ -3,6 +3,7 @@ const setupDeviceNamespace = require('./namespaces/deviceNamespace');
 const setupRoomEspNameSpcae = require('./namespaces/roomEspNamespace');
 const setupRoomUserNameSpcae = require('./namespaces/roomUserNamespace');
 const setupMqttNamespace = require('./namespaces/mqttNamespace');
+const taskHandlers = require('./handlers/taskHandlers');
 const deviceRoomUtils = require('./utils/deviceRooms');
 const mqttBroker = require('../mqtt/mqtt-broker');
 
@@ -16,6 +17,9 @@ module.exports = (io) => {
   setupRoomEspNameSpcae(io);
   setupRoomUserNameSpcae(io);
   setupMqttNamespace(io);
+
+  // Task listeners are global. Register them once, never per socket.
+  taskHandlers.registerTaskHandlers(io);
   
   // Export room utilities for potential use elsewhere
   return {
