@@ -153,8 +153,20 @@ async function main() {
   }, token);
   const skippedId = skippedRes.body?.data?.task?._id;
 
-  record('timer test setup: tasks created', oneTimeRes.statusCode === 201 && recurringRes.statusCode === 201 && skippedRes.statusCode === 201,
-    `statuses=${oneTimeRes.statusCode},${recurringRes.statusCode},${skippedRes.statusCode}`);
+  const recurringFailureRes = await request(PORT, 'POST', '/api/task-handler/tasks/create-task', {
+    ...baseTask,
+    name: 'Recurring Failure Regression',
+    schedule: { startDate, startTime: '12:00', recurrence: { type: 'daily', interval: 1 } },
+    conditions: [{ type: 'device_status', device: device._id.toString(), operator: 'equals', value: 'off' }]
+  }, token);
+  const recurringFailureId = recurringFailureRes.body?.data?.task?._id;
+
+  record('timer test setup: tasks created',
+    oneTimeRes.statusCode === 201 &&
+    recurringRes.statusCode === 201 &&
+    skippedRes.statusCode === 201 &&
+    recurringFailureRes.statusCode === 201,
+    `statuses=${oneTimeRes.statusCode},${recurringRes.statusCode},${skippedRes.statusCode},${recurringFailureRes.statusCode}`);
 
   const userConn = await connect('/ws/user', token);
   const roomConn = await connect('/ws/room-user', token);
@@ -227,6 +239,31 @@ async function main() {
     `count=${historySkippedList.length}`);
   record('skipped task delivered exactly one /ws/user event', skippedUpdates.length === 1,
     `count=${skippedUpdates.length}`);
+  record('skipped one-time task event marks terminal=true', skippedUpdates[0]?.terminal === true,
+    JSON.stringify(skippedUpdates[0] || null));
+
+  await scheduler.executeTask(recurringFailureId);
+  await sleep(1000);
+
+  const recurringFailureAfter = await Task.findById(recurringFailureId).lean();
+  const recurringFailureUpdates = userConn.events.task.filter((event) => String(event.taskId) === String(recurringFailureId));
+  const liveAfterRecurringFailure = await request(PORT, 'GET', '/api/task-handler/tasks/user/my-tasks', null, token);
+  const liveRecurringFailureList = liveAfterRecurringFailure.body?.data || liveAfterRecurringFailure.body?.tasks || [];
+
+  record('recurring failed task remains active and rescheduled',
+    recurringFailureAfter?.status === 'active' &&
+    Boolean(recurringFailureAfter?.nextExecution) &&
+    new Date(recurringFailureAfter.nextExecution) > new Date(),
+    recurringFailureAfter ? `status=${recurringFailureAfter.status}, next=${recurringFailureAfter.nextExecution}` : 'missing');
+  record('recurring failed task remains in live timer list',
+    liveRecurringFailureList.some((task) => String(task._id) === String(recurringFailureId)),
+    `count=${liveRecurringFailureList.length}`);
+  record('recurring failed task delivered exactly one /ws/user event',
+    recurringFailureUpdates.length === 1,
+    `count=${recurringFailureUpdates.length}`);
+  record('recurring failed task event marks terminal=false',
+    recurringFailureUpdates[0]?.terminal === false,
+    JSON.stringify(recurringFailureUpdates[0] || null));
 
   userConn.events.esp.length = 0;
   roomConn.events.esp.length = 0;

@@ -570,7 +570,7 @@ initial `room-esp-status-updated` snapshot for each room.
 | ⬇ recv | `device-esp-status-response` | `{ deviceId, roomId, roomName, espConnected, timestamp }` | |
 | ⬇ recv | `mqtt-state-update-sent` | `{ deviceId, state }` | Ack for `update-state-mqtt` |
 | ⬇ recv | `mqtt-room-update-sent` | `{ roomId, updatesCount }` | Ack for `update-room-devices-mqtt` |
-| ⬇ recv | `task-update` | `{ taskId, status: "executed"\|"failed", message, device?, action?, deleted }` | Task notifications (room `user:<creatorId>`). A successful one-time task is deleted after execution and `deleted` is `true`; remove it from the timer list immediately. |
+| ⬇ recv | `task-update` | `{ taskId, status: "executed"\|"failed", message, device?, action?, deleted, terminal? }` | Task notifications (room `user:<creatorId>`). A successful one-time task is deleted after execution and `deleted` is `true`; remove it from the timer list immediately. On failed tasks, `terminal` is `true` only when a one-time task will not run again; recurring failures are `false`. |
 | ⬇ recv | `room-esp-status-updated` | `{ roomId, espConnected, timestamp }` | Initial snapshot and live ESP connect/disconnect notifications |
 | ⬇ recv | `error` | `{ message, error? }` | Any handler failure |
 
@@ -582,7 +582,7 @@ Joins socket room `device:<deviceId>`.
 |---|---|---|---|
 | ⬆ send | `report-state` | `{ state }` | Saves device status; notifies `/ws/user` with `state-update`; acks `state-reported` |
 | ⬇ recv | `state-update` | `{ deviceId?, state, updatedBy, userId? }` | Commands from users/ESP/room updates |
-| ⬇ recv | `task-update` | `{ taskId, status, message, action? }` | Task execution/failure broadcasts |
+| ⬇ recv | `task-update` | `{ taskId, status, message, action?, deleted?, terminal? }` | Task execution/failure broadcasts; `terminal` mirrors the user payload for failed tasks. |
 | ⬇ recv | `error` | `{ message }` | |
 
 #### `/ws/room-esp` — Room ESP Hub

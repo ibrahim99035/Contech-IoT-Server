@@ -92,7 +92,8 @@ function registerTaskHandlers(io) {
           device: deviceId,
           status: 'failed',
           message,
-          deleted: Boolean(taskData.deleted)
+          deleted: Boolean(taskData.deleted),
+          terminal: Boolean(taskData.terminal)
         });
       }
 
@@ -104,7 +105,8 @@ function registerTaskHandlers(io) {
           status: 'failed',
           message,
           device: taskData.device,
-          deleted: Boolean(taskData.deleted)
+          deleted: Boolean(taskData.deleted),
+          terminal: Boolean(taskData.terminal)
         });
       }
 
