@@ -2,6 +2,95 @@
 
 **From:** Contech IoT Server  
 **Date:** 2026-12-02  
+**Subject:** ESP/room presence now self-heals in production
+
+## TL;DR
+
+The server now clears stale `espConnected` flags from the retained ESP
+status/LWT messages. This is a server-side fix only.
+
+- No ESP firmware change.
+- No required client-app change.
+- No new REST endpoint, WebSocket event, or payload field.
+- Room list responses now show `espConnected: false` when the ESP is actually
+  offline:
+  - `GET /api/rooms-handler/rooms/user/get-all`
+  - `GET /api/rooms-handler/rooms/apartment/:apartmentId`
+- The existing `room-esp-status-updated` event is still the live source of
+  truth when the flag changes.
+
+## What was wrong
+
+The API subscribed to the ESP `disconnect` topic but not to the retained ESP
+`status`/LWT topic. After a board or broker restart, retained `"offline"`
+messages were never processed, so `Room.esp_component_connected` could remain
+`true` indefinitely.
+
+That is why the UI could show a room as ESP-connected while the board was
+offline.
+
+## What changed
+
+Deployed commit: `a35355d`
+`fix(mqtt): handle ESP status LWT and reconcile stale room presence`
+
+- The API now subscribes to `home-automation/esp/+/status`.
+- Retained/plain-text `"offline"` LWT payloads are handled correctly.
+- The room is resolved from the status topic (`esp_<roomId>`), so presence
+  recovery works after an API restart without any in-memory auth mapping.
+- A startup reconciliation pass clears rooms that are still marked connected
+  when there is no live MQTT presence.
+- A room-level status message does not clear the room while the broker presence
+  plugin still reports another live client for that room.
+
+No firmware or client-app changes were required.
+
+## What Instinct needs to do
+
+Nothing is mandatory for compatibility. Existing clients continue to work.
+
+Please verify these client behaviors:
+
+1. `room-esp-status-updated` on `/ws/user` and `/ws/room-user` updates the
+   room and device ESP indicators:
+
+   ```js
+   socket.on('room-esp-status-updated', ({ roomId, espConnected }) => {
+     updateRoomEspState(roomId, espConnected);
+   });
+   ```
+
+2. On initial load or reconnect, use the server's initial
+   `room-esp-status-updated` snapshot, or refetch the room list, so the UI does
+   not keep a cached `true` value.
+
+3. Do not infer ESP connectivity from device `status`/online state. Use
+   `espConnected` and treat `room-esp-status-updated` as authoritative.
+
+If the app was already open during this deployment, it may show the previous
+cached value until it receives the event or reconnects. A one-time room-list
+refetch clears that.
+
+## Production verification
+
+- API restarted at `2026-12-02T20:38:42Z`.
+- Retained offline statuses were processed at `20:38:49Z`.
+- The stale production rooms were cleared:
+  - `living` → `espConnected: false`
+  - `ESP Room (restored)` → `espConnected: false`
+- Database values are `false`; the room-list REST responses map this field
+  directly from the database.
+- Presence test suite passed, including retained status cleanup, post-restart
+  disconnect, and reconciliation cases.
+- Timer regression suite passed.
+- CI, Docker publish, and production deploy workflows succeeded.
+
+---
+
+# Previous message: `task-update.terminal` in production
+
+**From:** Contech IoT Server  
+**Date:** 2026-12-02  
 **Subject:** `task-update.terminal` is now deployed in production
 
 ## TL;DR
