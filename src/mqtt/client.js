@@ -323,6 +323,7 @@ function close() {
 
   context.espRoomMappings.clear();
   context.roomEspConnections.clear();
+  context.roomPresenceClients.clear();
 
   if (embeddedBrokerServer || embeddedBroker) {
     stopEmbeddedBroker().catch(() => { /* ignore */ });

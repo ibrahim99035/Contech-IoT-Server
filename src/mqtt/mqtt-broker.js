@@ -10,12 +10,13 @@
  * @module mqtt/mqtt-broker
  */
 
-const { context, espRoomMappings, roomEspConnections } = require('./context');
+const { context, espRoomMappings, roomEspConnections, roomPresenceClients } = require('./context');
 const clientModule = require('./client');
 const { handleMessage } = require('./messageRouter');
 const devicePublisher = require('./publishers/devicePublisher');
 const espPublisher = require('./publishers/espPublisher');
 const { handleEspDisconnection } = require('./handlers/espHandler');
+const { reconcileRoomEspStatus } = require('./handlers/presenceHandler');
 const { updateRoomEspStatus } = require('./handlers/roomHandler');
 const taskEvents = require('../websockets/taskEventEmitter');
 const logger = require('../config/logger');
@@ -106,6 +107,16 @@ async function initialize(socketIo) {
   }
 
   registerTaskEventHandlers();
+
+  if (String(process.env.ESP_RECONCILE_ENABLED ?? 'true').toLowerCase() !== 'false') {
+    const delayMs = Number(process.env.ESP_RECONCILE_DELAY_MS || 5000);
+
+    setTimeout(() => {
+      reconcileRoomEspStatus().catch((error) => {
+        logger.error('ESP presence reconciliation failed', { error: error.message });
+      });
+    }, delayMs).unref?.();
+  }
 }
 
 const facade = {
@@ -121,6 +132,7 @@ const facade = {
   updateRoomEspStatus,
   close: clientModule.close,
   roomEspConnections,
+  roomPresenceClients,
   espRoomMappings
 };
 

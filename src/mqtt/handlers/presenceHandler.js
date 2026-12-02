@@ -9,7 +9,7 @@
  * @module mqtt/handlers/presenceHandler
  */
 
-const { espRoomMappings, roomEspConnections } = require('../context');
+const { espRoomMappings, roomEspConnections, roomPresenceClients } = require('../context');
 const Room = require('../../models/Room');
 const { updateRoomEspStatus } = require('./roomHandler');
 const { handleEspDisconnection } = require('./espHandler');
@@ -17,6 +17,26 @@ const logger = require('../../config/logger');
 
 function normalizeId(value) {
   return value === undefined || value === null || value === '' ? null : String(value);
+}
+
+function presenceClientId(payload, espId) {
+  return normalizeId(payload && payload.clientId) || normalizeId(espId);
+}
+
+function addPresenceClient(roomId, clientId) {
+  if (!roomId || !clientId) return;
+  if (!roomPresenceClients.has(roomId)) {
+    roomPresenceClients.set(roomId, new Set());
+  }
+  roomPresenceClients.get(roomId).add(clientId);
+}
+
+function removePresenceClient(roomId, clientId) {
+  if (!roomId || !clientId) return;
+  const clients = roomPresenceClients.get(roomId);
+  if (!clients) return;
+  clients.delete(clientId);
+  if (clients.size === 0) roomPresenceClients.delete(roomId);
 }
 
 function addEspToRoom(roomId, espId) {
@@ -59,6 +79,7 @@ async function handleEspPresenceMessage(espId, payload) {
   const online = payload.online;
   const mapping = espRoomMappings.get(espId);
   const roomId = normalizeId(payload.roomId) || normalizeId(mapping && mapping.roomId);
+  const clientId = presenceClientId(payload, espId);
 
   if (!espId || !roomId) {
     logger.debug('Ignoring ESP presence event without an ESP or room id', { espId, online });
@@ -74,6 +95,7 @@ async function handleEspPresenceMessage(espId, payload) {
 
     if (online) {
       addEspToRoom(roomId, espId);
+      addPresenceClient(roomId, clientId);
 
       // /ws/mqtt-bridge and MQTT-auth ESPs also update this field, but the
       // broker presence event is the only signal that survives a server
@@ -92,12 +114,15 @@ async function handleEspPresenceMessage(espId, payload) {
       return;
     }
 
+    removePresenceClient(roomId, clientId);
+
     if (mapping) {
       // Use the authenticated mapping when available: it carries the room the
       // ESP actually belongs to and removes the compact-state/auth entry too.
       await handleEspDisconnection(espId);
       const mappedRoomId = normalizeId(mapping.roomId);
       if (mappedRoomId && mappedRoomId !== roomId) {
+        removePresenceClient(mappedRoomId, clientId);
         await removeEspFromRoom(mappedRoomId, espId);
       }
     } else {
@@ -116,4 +141,32 @@ async function handleEspPresenceMessage(espId, payload) {
   }
 }
 
-module.exports = { handleEspPresenceMessage };
+/**
+ * Clear stale room flags after a restart. The retained ESP status topics are
+ * processed first (they resolve the room from `esp_<roomId>`), so any room
+ * still marked true here has no live broker presence or retained online status.
+ */
+async function reconcileRoomEspStatus() {
+  const connectedRooms = new Set([...roomEspConnections.keys()].map(String));
+  const rooms = await Room.find({ esp_component_connected: true })
+    .select('_id')
+    .lean();
+
+  let cleared = 0;
+
+  for (const room of rooms) {
+    if (!connectedRooms.has(String(room._id))) {
+      await updateRoomEspStatus(room._id, false);
+      cleared += 1;
+    }
+  }
+
+  logger.info('ESP presence reconciliation complete', {
+    checked: rooms.length,
+    cleared
+  });
+
+  return cleared;
+}
+
+module.exports = { handleEspPresenceMessage, reconcileRoomEspStatus };

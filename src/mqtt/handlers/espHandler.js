@@ -3,13 +3,55 @@
  * @module mqtt/handlers/espHandler
  */
 
-const { context, espRoomMappings, roomEspConnections } = require('../context');
+const { context, espRoomMappings, roomEspConnections, roomPresenceClients } = require('../context');
 const Device = require('../../models/Device');
 const Room = require('../../models/Room');
 const { normalizeState } = require('../../websockets/utils/stateUtils');
 const { publishEspAuthResponse, publishEspCompactResponse } = require('../publishers/espPublisher');
 const { updateRoomEspStatus } = require('./roomHandler');
 const logger = require('../../config/logger');
+
+const ESP_ROOM_ID_PATTERN = /^esp_([0-9a-f]{24})$/i;
+
+/**
+ * ESP status topics embed the room id (`esp_<roomId>`), while the MQTT client
+ * id adds a chip suffix. Resolve the room directly from the topic so status
+ * messages still work after the API restarts and the in-memory auth mapping
+ * is gone.
+ * @param {string} espId
+ * @returns {string|null}
+ */
+function roomIdFromEspId(espId) {
+  const match = ESP_ROOM_ID_PATTERN.exec(String(espId || ''));
+  return match ? match[1] : null;
+}
+
+/**
+ * Normalize the ESP status payload. The firmware LWT is the plain string
+ * "offline"; accept JSON and boolean variants as well for compatibility.
+ * @param {string} raw
+ * @param {object} payload
+ * @returns {boolean|null}
+ */
+function parseEspOnline(raw, payload) {
+  const text = String(raw || '').trim().toLowerCase();
+
+  if (text === 'online') return true;
+  if (text === 'offline') return false;
+  if (text === 'true' || text === '1') return true;
+  if (text === 'false' || text === '0') return false;
+
+  if (payload && typeof payload === 'object') {
+    if (typeof payload.online === 'boolean') return payload.online;
+    if (typeof payload.connected === 'boolean') return payload.connected;
+
+    const status = String(payload.status ?? payload.state ?? '').toLowerCase();
+    if (status === 'online' || status === 'true' || status === '1') return true;
+    if (status === 'offline' || status === 'false' || status === '0') return false;
+  }
+
+  return null;
+}
 
 /**
  * The broker presence plugin publishes "online" as soon as it sees the auth
@@ -226,15 +268,79 @@ function subscribeEspToRoom(espId, roomId) {
 }
 
 /**
+ * Handle the firmware's retained `home-automation/esp/{espId}/status` topic.
+ * The LWT is `"offline"` and the topic embeds the room id, so this is the
+ * authoritative fallback when the broker presence plugin has no route (for
+ * example when the board disconnected before the plugin was deployed).
+ * @param {string} espId
+ * @param {string} rawMessage
+ * @param {object} payload
+ */
+async function handleEspStatusMessage(espId, rawMessage, payload) {
+  try {
+    const online = parseEspOnline(rawMessage, payload);
+    if (online === null) return;
+
+    const mapping = espRoomMappings.get(espId);
+    const roomId = (mapping && mapping.roomId) || roomIdFromEspId(espId);
+    if (!roomId) return;
+
+    const room = await Room.findById(roomId).select('_id');
+    if (!room) {
+      logger.warn('ESP status for unknown room', { espId, roomId });
+      return;
+    }
+
+    if (online) {
+      if (!roomEspConnections.has(roomId)) {
+        roomEspConnections.set(roomId, new Set());
+      }
+      roomEspConnections.get(roomId).add(espId);
+      await updateRoomEspStatus(roomId, true);
+    } else {
+      // The status topic is room-level. If the broker presence plugin still
+      // reports a live client for this room, another board may be online; let
+      // the plugin's per-client offline event decide.
+      const presenceClients = roomPresenceClients.get(roomId);
+      if (presenceClients && presenceClients.size > 0) {
+        logger.debug('Ignoring room-level ESP offline status while broker presence is online', {
+          espId,
+          roomId,
+          clients: presenceClients.size
+        });
+        return;
+      }
+
+      const connections = roomEspConnections.get(roomId);
+
+      if (connections) {
+        connections.delete(espId);
+        if (connections.size === 0) {
+          roomEspConnections.delete(roomId);
+          await updateRoomEspStatus(roomId, false);
+        }
+      } else {
+        await updateRoomEspStatus(roomId, false);
+      }
+
+      espRoomMappings.delete(espId);
+    }
+
+    logger.info('ESP status updated via MQTT', { espId, roomId, online });
+  } catch (error) {
+    logger.error('Error handling ESP status', { espId, error: error.message });
+  }
+}
+
+/**
  * Handle ESP disconnection cleanup.
  * @param {string} espId
  */
 async function handleEspDisconnection(espId) {
   try {
     const espMapping = espRoomMappings.get(espId);
-    if (!espMapping) return;
-
-    const roomId = espMapping.roomId;
+    const roomId = (espMapping && espMapping.roomId) || roomIdFromEspId(espId);
+    if (!roomId) return;
 
     if (roomEspConnections.has(roomId)) {
       roomEspConnections.get(roomId).delete(espId);
@@ -243,6 +349,10 @@ async function handleEspDisconnection(espId) {
         roomEspConnections.delete(roomId);
         await updateRoomEspStatus(roomId, false);
       }
+    } else {
+      // The API restarted between auth and disconnect, so the in-memory set
+      // is empty. The topic still carries the room id; clear the stale flag.
+      await updateRoomEspStatus(roomId, false);
     }
 
     espRoomMappings.delete(espId);
@@ -256,6 +366,7 @@ async function handleEspDisconnection(espId) {
 module.exports = {
   handleEspAuthMessage,
   handleEspCompactStateMessage,
+  handleEspStatusMessage,
   handleEspDisconnection,
   subscribeEspToRoom
 };

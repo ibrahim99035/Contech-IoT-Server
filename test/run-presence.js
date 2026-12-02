@@ -29,6 +29,7 @@ process.env.MQTT_ENABLED = 'true';
 process.env.JWT_SECRET = JWT_SECRET;
 process.env.NODE_ENV = 'test';
 process.env.SCHEDULER_ENABLED = 'false';
+process.env.ESP_RECONCILE_ENABLED = 'false';
 delete process.env.MQTT_USERNAME;
 delete process.env.MQTT_PASSWORD;
 
@@ -41,6 +42,7 @@ const User = require('../src/models/User');
 const Apartment = require('../src/models/Apartment');
 const Room = require('../src/models/Room');
 const mqttBroker = require('../src/mqtt/mqtt-broker');
+const { reconcileRoomEspStatus } = require('../src/mqtt/handlers/presenceHandler');
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let passed = 0;
@@ -121,6 +123,15 @@ async function publish(client, topic, payload) {
   });
 }
 
+async function publishRaw(client, topic, payload, options = {}) {
+  await new Promise((resolve, reject) => {
+    client.publish(topic, payload, { qos: 1, ...options }, (error) => {
+      if (error) reject(error);
+      else resolve();
+    });
+  });
+}
+
 function presenceTopic(espId) {
   return `contech/presence/esp/${espId}`;
 }
@@ -147,6 +158,7 @@ async function main() {
   ]);
 
   mqttBroker.roomEspConnections.clear();
+  mqttBroker.roomPresenceClients.clear();
   mqttBroker.espRoomMappings.clear();
 
   const user = await User.create({
@@ -330,7 +342,61 @@ async function main() {
   record('presence unknown room is ignored safely', Boolean(room1StillOffline && !room1StillOffline.esp_component_connected),
     room1StillOffline ? `esp=${room1StillOffline.esp_component_connected}` : 'missing');
 
-  // Clear any retained value for the presence topics this test used. The suite
+  // ESP status topic embeds the room id (`esp_<roomId>`). The retained LWT is
+  // the plain string "offline"; this is the fallback when the presence plugin
+  // was not loaded when the board disconnected.
+  const room1IdForStatus = room1._id.toString();
+  const statusEsp = `esp_${room1IdForStatus}`;
+  const statusTopic = `home-automation/esp/${statusEsp}/status`;
+
+  await publishRaw(publisher, statusTopic, 'online', { retain: true });
+  const statusOnline = await waitForDb(
+    () => Room.findById(room1._id),
+    (room) => room && room.esp_component_connected === true
+  );
+  record('esp status online: room connected', Boolean(statusOnline),
+    statusOnline ? `esp=${statusOnline.esp_component_connected}` : 'not persisted');
+
+  // Simulate a server restart: the in-memory auth mapping is gone, but the
+  // status topic still carries the room id and the retained LWT is offline.
+  mqttBroker.espRoomMappings.clear();
+  mqttBroker.roomEspConnections.clear();
+  mqttBroker.roomPresenceClients.clear();
+  await publishRaw(publisher, statusTopic, 'offline', { retain: true });
+  const statusOffline = await waitForDb(
+    () => Room.findById(room1._id),
+    (room) => room && room.esp_component_connected === false
+  );
+  record('esp status offline clears room after restart', Boolean(statusOffline),
+    statusOffline ? `esp=${statusOffline.esp_component_connected}` : 'not persisted');
+
+  // V1.5 LWT on .../disconnect must also clear after a restart, without the
+  // in-memory mapping.
+  await mqttBroker.updateRoomEspStatus(room1IdForStatus, true);
+  mqttBroker.espRoomMappings.clear();
+  mqttBroker.roomEspConnections.clear();
+  mqttBroker.roomPresenceClients.clear();
+  await publishRaw(publisher, `home-automation/esp/${statusEsp}/disconnect`, '');
+  const disconnectOffline = await waitForDb(
+    () => Room.findById(room1._id),
+    (room) => room && room.esp_component_connected === false
+  );
+  record('esp disconnect clears room after restart', Boolean(disconnectOffline),
+    disconnectOffline ? `esp=${disconnectOffline.esp_component_connected}` : 'not persisted');
+
+  // Startup reconciliation is the final safety net for rooms with no retained
+  // status message at all.
+  await mqttBroker.updateRoomEspStatus(room1IdForStatus, true);
+  mqttBroker.espRoomMappings.clear();
+  mqttBroker.roomEspConnections.clear();
+  mqttBroker.roomPresenceClients.clear();
+  const reconciledCount = await reconcileRoomEspStatus();
+  const reconciledRoom = await Room.findById(room1._id);
+  record('esp reconciliation clears stale connected room',
+    reconciledCount >= 1 && Boolean(reconciledRoom && !reconciledRoom.esp_component_connected),
+    `cleared=${reconciledCount}, esp=${reconciledRoom && reconciledRoom.esp_component_connected}`);
+
+  // Clear any retained value for the topics this test used. The suite
   // publishes live events, but a plugin-enabled broker may already have a
   // retained value with the same generated topic from an earlier run.
   for (const espId of [esp1, esp2, authEsp, badEsp, 'unknown-esp']) {
@@ -338,11 +404,13 @@ async function main() {
       publisher.publish(presenceTopic(espId), '', { qos: 1, retain: true }, resolve);
     });
   }
+  await publishRaw(publisher, statusTopic, '', { retain: true });
   await delay(150);
 
   userSocket.socket.close();
   publisher.end(true);
   mqttBroker.roomEspConnections.clear();
+  mqttBroker.roomPresenceClients.clear();
   mqttBroker.espRoomMappings.clear();
   await stopServer();
 

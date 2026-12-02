@@ -49,6 +49,9 @@ async function handleMessage(topic, message) {
       case 'esp-auth':
         await espHandler.handleEspAuthMessage(route.id, payload);
         break;
+      case 'esp-status':
+        await espHandler.handleEspStatusMessage(route.id, message.toString(), payload);
+        break;
       case 'esp-disconnect':
         await espHandler.handleEspDisconnection(route.id);
         break;
