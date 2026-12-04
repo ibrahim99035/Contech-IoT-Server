@@ -36,7 +36,9 @@ const TEST = {
   deviceOrder: 2,
   roomPassword: 'E2eRoom!2026#Aa9',
   serial: `prod-e2e-sock-${Date.now()}`,
-  espId: `prod-esp-${Date.now()}`,
+  // The auth topic must match the room's persisted esp_id or the legacy
+  // `esp_<roomId>` alias enforced by the API.
+  espId: 'esp_6aef6741e39d6ee8812f3059',
 };
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

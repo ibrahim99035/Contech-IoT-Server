@@ -14,16 +14,44 @@ const logger = require('../../config/logger');
 const ESP_ROOM_ID_PATTERN = /^esp_([0-9a-f]{24})$/i;
 
 /**
- * ESP status topics embed the room id (`esp_<roomId>`), while the MQTT client
- * id adds a chip suffix. Resolve the room directly from the topic so status
- * messages still work after the API restarts and the in-memory auth mapping
- * is gone.
+ * Resolve the room for an ESP topic after an API restart. The in-memory auth
+ * mapping is preferred; otherwise look up the persisted board id, with a
+ * legacy fallback for rooms whose topic is still `esp_<roomId>`.
  * @param {string} espId
- * @returns {string|null}
+ * @returns {Promise<string|null>}
  */
-function roomIdFromEspId(espId) {
-  const match = ESP_ROOM_ID_PATTERN.exec(String(espId || ''));
-  return match ? match[1] : null;
+async function resolveRoomIdForEsp(espId) {
+  const id = String(espId || '');
+  if (!id) return null;
+
+  const mapping = espRoomMappings.get(id);
+  if (mapping && mapping.roomId) return String(mapping.roomId);
+
+  const room = await Room.findOne({ esp_id: id }).select('_id').lean();
+  if (room) return String(room._id);
+
+  const match = ESP_ROOM_ID_PATTERN.exec(id);
+  if (!match) return null;
+
+  const legacyRoomId = match[1];
+  const exists = await Room.exists({ _id: legacyRoomId });
+  return exists ? legacyRoomId : null;
+}
+
+/**
+ * Check that the topic-level board id belongs to the room in the auth payload.
+ * This prevents a board with a valid credential for its own room from claiming
+ * another room. The `esp_<roomId>` alias keeps older boards working.
+ * @param {string} espId
+ * @param {object} room
+ * @returns {boolean}
+ */
+function isEspIdForRoom(espId, room) {
+  if (!room) return false;
+  const id = String(espId || '');
+  if (!id) return false;
+  if (room.esp_id && String(room.esp_id) === id) return true;
+  return id === `esp_${room._id}`;
 }
 
 /**
@@ -97,6 +125,20 @@ async function handleEspAuthMessage(espId, payload) {
     const room = await Room.findById(roomId);
     if (!room) {
       return publishEspAuthResponse(espId, { success: false, error: 'Room not found' });
+    }
+
+    const bindingEnabled = String(process.env.ESP_ID_BINDING_ENABLED ?? 'true').toLowerCase() !== 'false';
+    if (bindingEnabled && !isEspIdForRoom(espId, room)) {
+      await clearFailedAuthPresence(espId, roomId);
+      logger.warn('Rejected ESP auth for mismatched board and room', {
+        espId,
+        roomId,
+        roomEspId: room.esp_id
+      });
+      return publishEspAuthResponse(espId, {
+        success: false,
+        error: 'ESP ID does not belong to this room'
+      });
     }
 
     if (room.roomPassword) {
@@ -281,8 +323,7 @@ async function handleEspStatusMessage(espId, rawMessage, payload) {
     const online = parseEspOnline(rawMessage, payload);
     if (online === null) return;
 
-    const mapping = espRoomMappings.get(espId);
-    const roomId = (mapping && mapping.roomId) || roomIdFromEspId(espId);
+    const roomId = await resolveRoomIdForEsp(espId);
     if (!roomId) return;
 
     const room = await Room.findById(roomId).select('_id');
@@ -338,8 +379,7 @@ async function handleEspStatusMessage(espId, rawMessage, payload) {
  */
 async function handleEspDisconnection(espId) {
   try {
-    const espMapping = espRoomMappings.get(espId);
-    const roomId = (espMapping && espMapping.roomId) || roomIdFromEspId(espId);
+    const roomId = await resolveRoomIdForEsp(espId);
     if (!roomId) return;
 
     if (roomEspConnections.has(roomId)) {
@@ -368,5 +408,7 @@ module.exports = {
   handleEspCompactStateMessage,
   handleEspStatusMessage,
   handleEspDisconnection,
-  subscribeEspToRoom
+  subscribeEspToRoom,
+  resolveRoomIdForEsp,
+  isEspIdForRoom
 };

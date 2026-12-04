@@ -1,0 +1,21 @@
+/**
+ * Server-generated room secret helpers.
+ *
+ * The feature is gated so the server can be deployed before the mobile app is
+ * updated to send `boardConfig.pwd` to the board. When disabled, room creation
+ * keeps the legacy client-supplied password behaviour.
+ */
+
+'use strict';
+
+const crypto = require('crypto');
+
+function isRoomSecretGenerationEnabled() {
+  return String(process.env.ROOM_SECRET_GENERATION_ENABLED ?? 'false').toLowerCase() === 'true';
+}
+
+function generateRoomSecret() {
+  return crypto.randomBytes(32).toString('base64url');
+}
+
+module.exports = { isRoomSecretGenerationEnabled, generateRoomSecret };

@@ -176,7 +176,12 @@ async function setupAdminJS() {
         resource: Room,
         options: {
           navigation: { name: 'Smart Home', icon: 'Grid' },
-          listProperties: ['name', 'type', 'apartment', 'creator', 'esp_component_connected', 'createdAt']
+          listProperties: ['name', 'type', 'apartment', 'creator', 'esp_component_connected', 'createdAt'],
+          properties: {
+            roomPassword: { isVisible: false },
+            roomSecretVersion: { isVisible: false },
+            roomSecretRotatedAt: { isVisible: false }
+          }
         }
       },
       {

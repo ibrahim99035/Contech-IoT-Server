@@ -143,8 +143,9 @@ async function handleEspPresenceMessage(espId, payload) {
 
 /**
  * Clear stale room flags after a restart. The retained ESP status topics are
- * processed first (they resolve the room from `esp_<roomId>`), so any room
- * still marked true here has no live broker presence or retained online status.
+ * processed first (they resolve the room from the persisted `esp_id`), so any
+ * room still marked true here has no live broker presence or retained online
+ * status.
  */
 async function reconcileRoomEspStatus() {
   const connectedRooms = new Set([...roomEspConnections.keys()].map(String));

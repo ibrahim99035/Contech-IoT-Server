@@ -59,6 +59,7 @@
     "test:sockets": "node test/run-sockets.js",
     "test:timer": "node test/run-timer-status.js",
     "test:presence": "node test/run-presence.js",
+    "test:room-secret": "node test/run-room-secret.js",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "fix:room-esp-index": "node src/scripts/fixRoomEspIdIndex.js",

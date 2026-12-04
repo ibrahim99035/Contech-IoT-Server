@@ -82,7 +82,7 @@ exports.getRoomsByUser = async (req, res) => {
     // Fetch rooms with pagination and populated fields
     const rooms = await Room.find(query)
       .populate(populateConfig)
-      .select('_id name description apartment devices createdAt updatedAt creator')
+      .select('_id name description apartment devices createdAt updatedAt creator esp_component_connected esp_id')
       .sort(sortOptions)
       .skip(skip)
       .limit(limit)
@@ -99,7 +99,8 @@ exports.getRoomsByUser = async (req, res) => {
         description: room.description || '',
         createdAt: room.createdAt,
         updatedAt: room.updatedAt,
-        espConnected:room.esp_component_connected,
+        espConnected: room.esp_component_connected,
+        espId: room.esp_id,
         apartment: room.apartment ? {
           id: room.apartment._id,
           name: room.apartment.name,

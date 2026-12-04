@@ -4,6 +4,7 @@ const User = require('../../../models/User');
 const mongoose = require('mongoose');
 const { roomSchema } = require('../../../validation/roomValidation');
 const { checkRoomLimits } = require('../../../middleware/checkSubscriptionLimits');
+const { generateRoomSecret, isRoomSecretGenerationEnabled } = require('../../../utils/roomSecret');
 
 exports.createRoom = async (req, res) => {
   let session = null;
@@ -50,12 +51,21 @@ exports.createRoom = async (req, res) => {
       });
     }
 
+    const secretGenerationEnabled = isRoomSecretGenerationEnabled();
+    const roomSecret = secretGenerationEnabled ? generateRoomSecret() : null;
+
     const roomData = { 
       ...req.body, 
       creator: req.user._id,
       users: [req.user._id],
       type: req.body.type || 'other',
     };
+
+    if (roomSecret) {
+      // The server owns the room secret; ignore any legacy client-supplied
+      // value. The pre-save hook hashes this before it reaches MongoDB.
+      roomData.roomPassword = roomSecret;
+    }
 
     let roomIdCreated;
     if (useTransaction && session) {
@@ -86,9 +96,20 @@ exports.createRoom = async (req, res) => {
       .populate('users', 'name email')
       .populate('creator', 'name email');
 
+    // Never echo the full Room document: it contains the bcrypt hash. The
+    // boardConfig block is the only place a plaintext secret is returned.
+    const room = populatedRoom.toObject();
+    delete room.roomPassword;
+    room.espId = populatedRoom.esp_id;
+
+    const data = { room };
+    if (roomSecret) {
+      data.boardConfig = { pwd: roomSecret };
+    }
+
     return res.status(201).json({
       success: true,
-      data: { room: populatedRoom },
+      data,
       message: 'Room created successfully'
     });
 

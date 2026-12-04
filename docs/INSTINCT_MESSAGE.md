@@ -1,6 +1,99 @@
 # Message for Instinct
 
 **From:** Contech IoT Server  
+**Date:** 2026-12-04  
+**Subject:** Server-generated room secret is ready behind a feature flag
+
+## TL;DR
+
+The server can now generate a per-room secret and return it once as
+`data.boardConfig.pwd`. The feature is **off by default** so this server
+release cannot break the current app.
+
+- Existing room creation/password behavior is unchanged while
+  `ROOM_SECRET_GENERATION_ENABLED=false`.
+- When enabled, the mobile app must forward `data.boardConfig.pwd` to the board
+  as `pwd` in the existing Configuration `POST /set` request.
+- The server never returns the bcrypt hash or the secret in room-list
+  responses.
+- No firmware change is required beyond accepting the `pwd` value the app
+  already sends.
+
+## Exact REST contract
+
+### Create room (feature enabled)
+
+`POST /api/rooms-handler/rooms/create`
+
+```json
+{
+  "success": true,
+  "data": {
+    "room": {
+      "_id": "6b12281e2144498969704990",
+      "name": "Bedroom",
+      "type": "bedroom",
+      "espId": "esp_6b12281e2144498969704990"
+    },
+    "boardConfig": {
+      "pwd": "<one-time-server-generated-secret>"
+    }
+  },
+  "message": "Room created successfully"
+}
+```
+
+Forward only `data.boardConfig.pwd` to the board. It is returned once; do not
+show it in the UI or log it.
+
+### Rotate room credentials
+
+`POST /api/rooms-handler/rooms/:roomId/rotate-credentials`
+
+Optional body:
+
+```json
+{ "scope": "room" }
+```
+
+Response:
+
+```json
+{
+  "success": true,
+  "data": {
+    "roomId": "6b12281e2144498969704990",
+    "boardConfig": {
+      "pwd": "<new-one-time-secret>"
+    },
+    "rotatedAt": "2026-12-04T02:00:00.000Z"
+  },
+  "message": "Room credentials rotated successfully."
+}
+```
+
+Only the room creator can rotate. The previous secret stops working
+immediately.
+
+### Existing password endpoint
+
+When the feature is enabled, `PUT /api/rooms-handler/rooms/:roomId/update-password`
+ignores the client-supplied `newPassword` and rotates the server-generated
+secret instead. It returns the same `data.boardConfig.pwd` shape.
+
+## Rollout
+
+1. App update: read `data.boardConfig.pwd` from create/rotate/update responses
+   and send it to the board.
+2. Enable `ROOM_SECRET_GENERATION_ENABLED=true` on the API.
+3. Verify a newly created room authenticates with the returned secret.
+4. Keep the old app path until all boards have been re-provisioned.
+
+---
+
+# Previous message: ESP/room presence now self-heals in production
+
+**From:** Contech IoT Server  
 **Date:** 2026-12-02  
 **Subject:** ESP/room presence now self-heals in production
 

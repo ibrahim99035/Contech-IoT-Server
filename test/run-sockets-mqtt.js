@@ -980,7 +980,7 @@ async function main() {
   // ── 10. ESP auth / compact-state / disconnect ───────────────────────────
   section('10. MQTT ESP auth, compact-state, disconnect');
   {
-    const espId = `esp-test-${Date.now()}`;
+    const espId = `esp_${ids.room1}`;
     const since = Date.now();
     await recorder.publish(espAuthTopic(espId), JSON.stringify({
       roomId: ids.room1,
@@ -998,7 +998,7 @@ async function main() {
     record('mqtt esp auth: /ws/room-user esp status true', Boolean(roomEvent), roomEvent ? JSON.stringify(roomEvent.payload) : 'no event');
     record('mqtt esp auth: Room.esp_component_connected true', Boolean(roomDoc), roomDoc ? `esp=${roomDoc.esp_component_connected}` : 'not persisted');
 
-    const badEspId = `esp-bad-${Date.now()}`;
+    const badEspId = `esp_${ids.room1}`;
     const badSince = Date.now();
     await recorder.publish(espAuthTopic(badEspId), JSON.stringify({
       roomId: ids.room1,

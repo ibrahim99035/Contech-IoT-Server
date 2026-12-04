@@ -285,7 +285,7 @@ async function main() {
 
   // An authenticated ESP mapping must be cleaned up by a broker disconnect.
   const room2Id = room2._id.toString();
-  const authEsp = `presence-auth-esp-${Date.now()}`;
+  const authEsp = room2.esp_id;
   await publish(publisher, `home-automation/esp/${authEsp}/auth`, {
     roomId: room2Id,
     roomPassword: 'RoomPass123!'
@@ -313,7 +313,7 @@ async function main() {
 
   // Presence is optimistic (it arrives before the API validates the password).
   // A failed auth must undo it instead of leaving a bad-password ESP "online".
-  const badEsp = `presence-bad-esp-${Date.now()}`;
+  const badEsp = room2.esp_id;
   await publish(publisher, presenceTopic(badEsp), presencePayload(badEsp, room2Id, true));
   const room2Optimistic = await waitForDb(
     () => Room.findById(room2._id),
@@ -333,6 +333,16 @@ async function main() {
     room2AfterBadAuth ? `esp=${room2AfterBadAuth.esp_component_connected}` : 'not persisted');
   record('presence after bad auth: no mapping created', !mqttBroker.getEspRoomMapping(badEsp),
     mqttBroker.getEspRoomMapping(badEsp) ? 'mapping present' : 'absent');
+
+  // A valid room password must not let a different board topic claim the room.
+  const mismatchEsp = `esp_${new mongoose.Types.ObjectId().toString()}`;
+  await publish(publisher, `home-automation/esp/${mismatchEsp}/auth`, {
+    roomId: room2Id,
+    roomPassword: 'RoomPass123!'
+  });
+  await delay(350);
+  record('auth binding: mismatched espId cannot claim room', !mqttBroker.getEspRoomMapping(mismatchEsp),
+    mqttBroker.getEspRoomMapping(mismatchEsp) ? 'mapping present' : 'absent');
 
   // Unknown room must not crash the router or touch another room.
   await publish(publisher, presenceTopic('unknown-esp'),
@@ -384,6 +394,30 @@ async function main() {
   record('esp disconnect clears room after restart', Boolean(disconnectOffline),
     disconnectOffline ? `esp=${disconnectOffline.esp_component_connected}` : 'not persisted');
 
+  // New rooms may have a persisted esp_id that is not `esp_<roomId>`. The
+  // status resolver must look it up in MongoDB instead of parsing the topic.
+  const randomEspId = `esp_${new mongoose.Types.ObjectId().toString()}`;
+  const randomStatusTopic = `home-automation/esp/${randomEspId}/status`;
+  const room3 = await Room.create({
+    name: 'Presence Random Esp Id Room',
+    type: 'other',
+    apartment: apartment._id,
+    creator: user._id,
+    users: [user._id],
+    esp_id: randomEspId,
+    esp_component_connected: true
+  });
+  mqttBroker.espRoomMappings.clear();
+  mqttBroker.roomEspConnections.clear();
+  mqttBroker.roomPresenceClients.clear();
+  await publishRaw(publisher, randomStatusTopic, 'offline', { retain: true });
+  const randomIdOffline = await waitForDb(
+    () => Room.findById(room3._id),
+    (room) => room && room.esp_component_connected === false
+  );
+  record('esp status resolves room by persisted esp_id', Boolean(randomIdOffline),
+    randomIdOffline ? `esp=${randomIdOffline.esp_component_connected}` : 'not persisted');
+
   // Startup reconciliation is the final safety net for rooms with no retained
   // status message at all.
   await mqttBroker.updateRoomEspStatus(room1IdForStatus, true);
@@ -399,12 +433,13 @@ async function main() {
   // Clear any retained value for the topics this test used. The suite
   // publishes live events, but a plugin-enabled broker may already have a
   // retained value with the same generated topic from an earlier run.
-  for (const espId of [esp1, esp2, authEsp, badEsp, 'unknown-esp']) {
+  for (const espId of [esp1, esp2, authEsp, badEsp, mismatchEsp, randomEspId, 'unknown-esp']) {
     await new Promise((resolve) => {
       publisher.publish(presenceTopic(espId), '', { qos: 1, retain: true }, resolve);
     });
   }
   await publishRaw(publisher, statusTopic, '', { retain: true });
+  await publishRaw(publisher, randomStatusTopic, '', { retain: true });
   await delay(150);
 
   userSocket.socket.close();

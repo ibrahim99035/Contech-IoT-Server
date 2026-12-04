@@ -11,6 +11,7 @@ const { getUsersByRoom } = require('../controllers/control/rooms/getUsersByRoom'
 const { removeUsersFromRoom } = require('../controllers/control/rooms/removeUsersFromRoom');
 const { exitRoom } = require('../controllers/control/rooms/exitRoom');
 const { updateRoomPassword } = require('../controllers/control/rooms/updateRoomPassword'); // Import the new controller
+const { rotateCredentials } = require('../controllers/control/rooms/rotateCredentials');
 
 // Middleware for authentication (Ensures user is authenticated)
 const { protect } = require('../middleware/authMiddleware');
@@ -200,5 +201,6 @@ router.get('/rooms/get-users/:roomId', protect, getUsersByRoom);
 router.put('/rooms/remove-user/:roomId', protect, removeUsersFromRoom);
 router.put('/rooms/exit-room/:roomId', protect, exitRoom);
 router.put('/rooms/:roomId/update-password', protect, updateRoomPassword);
+router.post('/rooms/:roomId/rotate-credentials', protect, rotateCredentials);
 
 module.exports = router;
