@@ -11,7 +11,7 @@ const logger = require('../../../config/logger');
 const Room = require('../../../models/Room');
 const mongoose = require('mongoose');
 const Joi = require('joi');
-const { generateRoomSecret, isRoomSecretGenerationEnabled } = require('../../../utils/roomSecret');
+const { isRoomSecretGenerationEnabled } = require('../../../utils/roomSecret');
 
 // Validation schema for updating room password
 const updatePasswordSchema = Joi.object({
@@ -66,26 +66,22 @@ exports.updateRoomPassword = async (req, res) => {
       return res.status(403).json({ success: false, message: 'Permission denied: Only the room creator can update the password.' });
     }
 
-    // When the server owns room secrets, this endpoint rotates the secret
-    // instead of accepting a client-chosen value. The plaintext is returned
-    // once so an updated app can send it to the board.
-    const secretGenerationEnabled = isRoomSecretGenerationEnabled();
-    const roomSecret = secretGenerationEnabled ? generateRoomSecret() : newPassword;
-    room.roomPassword = roomSecret;
-    room.roomSecretVersion = (room.roomSecretVersion || 1) + 1;
-    room.roomSecretRotatedAt = new Date();
+    // This is the legacy app's endpoint. Keep it compatible by updating the
+    // client-supplied password only; the server-generated roomSecretHash is
+    // rotated through the dedicated rotate-credentials endpoint. This lets an
+    // old app change its board password without invalidating a new board that
+    // is already using the server-generated secret.
+    room.roomPassword = newPassword;
     await room.save();
-
-    const data = secretGenerationEnabled
-      ? { roomId: room._id, boardConfig: { pwd: roomSecret }, rotatedAt: room.roomSecretRotatedAt }
-      : undefined;
 
     return res.status(200).json({
       success: true,
-      data,
-      message: secretGenerationEnabled
-        ? 'Room credentials rotated successfully.'
-        : 'Room password updated successfully.'
+      data: {
+        roomId: room._id,
+        legacyPasswordUpdated: true,
+        serverSecretRotationRequired: isRoomSecretGenerationEnabled()
+      },
+      message: 'Room password updated successfully.'
     });
 
   } catch (err) {

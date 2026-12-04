@@ -2,6 +2,12 @@ const Room = require('../../../models/Room');
 const Apartment = require('../../../models/Apartment');
 const Device = require('../../../models/Device');
 const mongoose = require('mongoose');
+const logger = require('../../../config/logger');
+const {
+  isMqttProvisioningEnabled,
+  deprovisionBoard,
+  mqttUsernameForRoom
+} = require('../../../services/mqttProvisioning');
 
 exports.deleteRoom = async (req, res) => {
   const roomId = req.params.id;
@@ -27,13 +33,30 @@ exports.deleteRoom = async (req, res) => {
       await Room.findByIdAndDelete(roomId, { session });
     });
     session.endSession();
-    return res.json({ message: 'Room deleted successfully' });
   } catch (error) {
     if (session) session.endSession();
     // Fallback without transaction if standalone Mongo does not support transactions
     await Apartment.findByIdAndUpdate(room.apartment, { $pull: { rooms: roomId } });
     await Device.deleteMany({ room: roomId });
     await Room.findByIdAndDelete(roomId);
-    return res.json({ message: 'Room deleted successfully' });
   }
+
+  // Best-effort broker cleanup. The room is already gone from the database, so
+  // a broker failure must not turn a successful delete into a 500. Skip the
+  // attempt entirely for legacy rooms while per-board credentials are off.
+  if (room.mqttUsername || isMqttProvisioningEnabled()) {
+    try {
+      await deprovisionBoard({
+        roomId,
+        username: room.mqttUsername || mqttUsernameForRoom(roomId)
+      });
+    } catch (error) {
+      logger.warn('Could not remove MQTT credentials for deleted room', {
+        roomId,
+        error: error.message
+      });
+    }
+  }
+
+  return res.json({ message: 'Room deleted successfully' });
 };

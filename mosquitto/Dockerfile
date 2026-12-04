@@ -16,3 +16,5 @@ RUN cc -O2 -fPIC -shared -Wall -Wextra \
 FROM eclipse-mosquitto:2.0.18
 
 COPY --from=plugin-builder /tmp/contech_presence.so /mosquitto/plugins/contech_presence.so
+COPY dynsec-entrypoint.sh /mosquitto/dynsec-entrypoint.sh
+RUN chmod +x /mosquitto/dynsec-entrypoint.sh

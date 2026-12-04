@@ -110,7 +110,17 @@ const getApartmentById = async (req, res) => {
             roomsWithPasswords: {
               $sum: {
                 $cond: [
-                  { $and: [{ $ne: ['$roomsInfo', null] }, { $ne: ['$roomsInfo.roomPassword', null] }] },
+                  {
+                    $and: [
+                      { $ne: ['$roomsInfo', null] },
+                      {
+                        $or: [
+                          { $ne: ['$roomsInfo.roomPassword', null] },
+                          { $ne: ['$roomsInfo.roomSecretHash', null] }
+                        ]
+                      }
+                    ]
+                  },
                   1,
                   0
                 ]
@@ -254,6 +264,16 @@ const getApartmentById = async (req, res) => {
 
     // Round the average to 2 decimal places
     analysis.averageDevicesPerRoom = Number(analysis.averageDevicesPerRoom.toFixed(2));
+
+    // This endpoint uses .lean(), so the Room toJSON transform does not run.
+    // Strip credential hashes explicitly before returning the apartment.
+    if (Array.isArray(apartment.rooms)) {
+      for (const room of apartment.rooms) {
+        delete room.roomPassword;
+        delete room.roomSecretHash;
+        delete room.mqttProvisioningError;
+      }
+    }
 
     res.json({
       success: true,

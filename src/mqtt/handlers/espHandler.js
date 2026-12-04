@@ -141,7 +141,7 @@ async function handleEspAuthMessage(espId, payload) {
       });
     }
 
-    if (room.roomPassword) {
+    if (room.roomPassword || room.roomSecretHash) {
       if (!roomPassword) {
         await clearFailedAuthPresence(espId, roomId);
         return publishEspAuthResponse(espId, { success: false, error: 'Room password required' });

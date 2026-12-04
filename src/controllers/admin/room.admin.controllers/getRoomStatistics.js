@@ -51,9 +51,9 @@ const getRoomStatistics = async (req, res) => {
         inactiveDevices: devices.filter(device => !device.activated).length
       },
       securityAnalysis: {
-        roomsWithPasswords: rooms.filter(room => room.roomPassword).length,
-        roomsWithoutPasswords: rooms.filter(room => !room.roomPassword).length,
-        passwordProtectionRate: (rooms.filter(room => room.roomPassword).length / rooms.length * 100) || 0
+        roomsWithPasswords: rooms.filter(room => room.roomPassword || room.roomSecretHash).length,
+        roomsWithoutPasswords: rooms.filter(room => !room.roomPassword && !room.roomSecretHash).length,
+        passwordProtectionRate: (rooms.filter(room => room.roomPassword || room.roomSecretHash).length / rooms.length * 100) || 0
       },
       occupancyAnalysis: {
         roomsWithUsers: rooms.filter(room => room.users.length > 0).length,

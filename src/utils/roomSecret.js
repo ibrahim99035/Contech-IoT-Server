@@ -15,7 +15,10 @@ function isRoomSecretGenerationEnabled() {
 }
 
 function generateRoomSecret() {
-  return crypto.randomBytes(32).toString('base64url');
+  // 24 random bytes encode to exactly 32 base64url characters. Keeping the
+  // value at 32 characters avoids overflowing small firmware/NVS buffers that
+  // were sized for the old client-supplied password.
+  return crypto.randomBytes(24).toString('base64url');
 }
 
 module.exports = { isRoomSecretGenerationEnabled, generateRoomSecret };

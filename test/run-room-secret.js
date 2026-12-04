@@ -120,7 +120,7 @@ async function main() {
   const boardConfig = created && created.body && created.body.data && created.body.data.boardConfig;
   const roomSecret = boardConfig && boardConfig.pwd;
 
-  record('create response contains boardConfig.pwd', typeof roomSecret === 'string' && roomSecret.length >= 32,
+  record('create response contains a 32-character boardConfig.pwd', typeof roomSecret === 'string' && roomSecret.length === 32,
     roomSecret ? `length=${roomSecret.length}` : 'missing');
   record('create response does not expose roomPassword', Boolean(room) && room.roomPassword === undefined,
     room ? `roomPassword=${room.roomPassword}` : 'no room');
@@ -128,27 +128,49 @@ async function main() {
     room ? `espId=${room.espId}, roomId=${room._id}` : 'no room');
 
   const stored = room ? await Room.findById(room._id) : null;
-  const storedHash = stored && stored.roomPassword;
+  const storedLegacyHash = stored && stored.roomPassword;
+  const storedSecretHash = stored && stored.roomSecretHash;
   const matchesSecret = stored ? await stored.matchRoomPassword(roomSecret) : false;
-  const matchesClientValue = stored ? await stored.matchRoomPassword('weak-client-value') : true;
+  const matchesClientValue = stored ? await stored.matchRoomPassword('weak-client-value') : false;
 
-  record('database stores a bcrypt hash', typeof storedHash === 'string' && storedHash.startsWith('$2'),
-    storedHash ? `prefix=${storedHash.slice(0, 4)}` : 'missing');
+  record('database stores bcrypt hashes', typeof storedLegacyHash === 'string' && storedLegacyHash.startsWith('$2')
+    && typeof storedSecretHash === 'string' && storedSecretHash.startsWith('$2'),
+  storedSecretHash ? `secretPrefix=${storedSecretHash.slice(0, 4)}` : 'missing');
   record('stored hash matches the generated secret', matchesSecret === true, `match=${matchesSecret}`);
-  record('client-supplied password is ignored', matchesClientValue === false, `match=${matchesClientValue}`);
+  record('legacy client password remains valid during transition', matchesClientValue === true, `match=${matchesClientValue}`);
 
   const rotated = await check('creator can rotate the room secret', 'POST',
     `/api/rooms-handler/rooms/${room._id}/rotate-credentials`, null, creatorToken, 200);
   const newSecret = rotated && rotated.body && rotated.body.data && rotated.body.data.boardConfig && rotated.body.data.boardConfig.pwd;
 
-  record('rotation returns a new secret', typeof newSecret === 'string' && newSecret.length >= 32 && newSecret !== roomSecret,
+  record('rotation returns a new 32-character secret', typeof newSecret === 'string' && newSecret.length === 32 && newSecret !== roomSecret,
     newSecret ? `length=${newSecret.length}` : 'missing');
 
   const afterRotate = room ? await Room.findById(room._id) : null;
   const oldStillMatches = afterRotate ? await afterRotate.matchRoomPassword(roomSecret) : true;
   const newMatches = afterRotate ? await afterRotate.matchRoomPassword(newSecret) : false;
+  const legacyStillMatches = afterRotate ? await afterRotate.matchRoomPassword('weak-client-value') : false;
   record('old secret stops working after rotation', oldStillMatches === false, `match=${oldStillMatches}`);
   record('new secret works after rotation', newMatches === true, `match=${newMatches}`);
+  record('legacy password survives server-secret rotation', legacyStillMatches === true, `match=${legacyStillMatches}`);
+
+  const legacyUpdate = await check('legacy update-password still works', 'PUT',
+    `/api/rooms-handler/rooms/${room._id}/update-password`, { newPassword: 'LegacyUpdate123!' }, creatorToken, 200);
+  record('legacy update-password does not return a board secret',
+    Boolean(legacyUpdate && legacyUpdate.body && legacyUpdate.body.data)
+      && legacyUpdate.body.data.boardConfig === undefined,
+    legacyUpdate ? `data=${JSON.stringify(legacyUpdate.body.data)}` : 'no response');
+
+  const afterLegacyUpdate = room ? await Room.findById(room._id) : null;
+  const serverSecretSurvivesLegacyUpdate = afterLegacyUpdate
+    ? await afterLegacyUpdate.matchRoomPassword(newSecret)
+    : false;
+  const newLegacyMatches = afterLegacyUpdate
+    ? await afterLegacyUpdate.matchRoomPassword('LegacyUpdate123!')
+    : false;
+  record('legacy update does not rotate the server secret', serverSecretSurvivesLegacyUpdate === true,
+    `match=${serverSecretSurvivesLegacyUpdate}`);
+  record('legacy update changes the legacy password', newLegacyMatches === true, `match=${newLegacyMatches}`);
 
   await check('non-creator cannot rotate the room secret', 'POST',
     `/api/rooms-handler/rooms/${room._id}/rotate-credentials`, null, otherToken, 403);
@@ -156,7 +178,11 @@ async function main() {
   const list = await check('room list returns rooms', 'GET', '/api/rooms-handler/rooms/user/get-all', null, creatorToken, 200);
   const listedRoom = list && list.body && Array.isArray(list.body.data) && list.body.data.find((item) => item.id === room._id);
   record('room list does not expose credentials',
-    Boolean(listedRoom) && listedRoom.roomPassword === undefined && listedRoom.boardConfig === undefined,
+    Boolean(listedRoom)
+      && listedRoom.roomPassword === undefined
+      && listedRoom.roomSecretHash === undefined
+      && listedRoom.mqtt_pass === undefined
+      && listedRoom.boardConfig === undefined,
     listedRoom ? `keys=${Object.keys(listedRoom).join(',')}` : 'room not listed');
   record('room list includes espConnected and espId',
     Boolean(listedRoom) && typeof listedRoom.espConnected === 'boolean' && listedRoom.espId === `esp_${room._id}`,
@@ -178,6 +204,9 @@ async function main() {
   record('legacy response has no boardConfig', Boolean(legacyData) && legacyData.boardConfig === undefined,
     legacyData ? `boardConfig=${legacyData.boardConfig}` : 'no data');
   record('legacy client password still works when disabled', legacyMatches === true, `match=${legacyMatches}`);
+  record('legacy room has no server secret hash',
+    Boolean(legacyStored) && legacyStored.roomSecretHash === undefined,
+    legacyStored ? `roomSecretHash=${legacyStored.roomSecretHash}` : 'no room');
 
   await stopServer();
   console.log(results.join('\n'));

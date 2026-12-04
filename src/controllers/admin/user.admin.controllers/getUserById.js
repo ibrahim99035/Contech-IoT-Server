@@ -21,7 +21,7 @@ const getUserById = async (req, res) => {
         select: '-creator -members',
         populate: {
           path: 'rooms',
-          select: '-roomPassword -users -creator',
+          select: '-roomPassword -roomSecretHash -mqttProvisioningError -users -creator',
           populate: {
             select: '-componentNumber -users -creator',
             path: 'devices'

@@ -90,7 +90,13 @@ const getAllUsers = async (req, res) => {
             $sum: { $cond: [{ $eq: ['$esp_component_connected', true] }, 1, 0] }
           },
           roomsWithPassword: {
-            $sum: { $cond: [{ $ne: ['$roomPassword', null] }, 1, 0] }
+            $sum: {
+              $cond: [
+                { $or: [{ $ne: ['$roomPassword', null] }, { $ne: ['$roomSecretHash', null] }] },
+                1,
+                0
+              ]
+            }
           },
           roomsByType: {
             $push: '$type'

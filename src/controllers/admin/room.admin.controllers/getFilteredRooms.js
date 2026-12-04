@@ -21,7 +21,12 @@ const getFilteredRooms = async (req, res) => {
     if (apartmentId) filter.apartment = apartmentId;
     if (creatorId) filter.creator = creatorId;
     if (hasPassword !== undefined) {
-      filter.roomPassword = hasPassword === 'true' ? { $exists: true, $ne: null } : { $exists: false };
+      const withPassword = [
+        { roomPassword: { $exists: true, $ne: null } },
+        { roomSecretHash: { $exists: true, $ne: null } }
+      ];
+      if (hasPassword === 'true') filter.$or = withPassword;
+      else filter.$nor = withPassword;
     }
     if (search) {
       filter.name = { $regex: search, $options: 'i' };

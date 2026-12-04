@@ -55,6 +55,39 @@ If you enable the optional `acl_file`, grant the API's MQTT user read access to
 `contech/presence/#` (the plugin publishes as the broker, so ESP write ACLs do
 not need to change).
 
+## Dynamic security (per-board MQTT credentials)
+
+Per-board credentials are opt-in. The default `mosquitto.conf` path is
+unchanged, so deploying the image does not alter production behaviour.
+
+To enable the dynsec plugin:
+
+1. Set `MQTT_DYN_SEC_ENABLED=true` for the `mqtt-broker` service.
+2. Set `MQTT_DYN_SEC_ADMIN_USERNAME` and `MQTT_DYN_SEC_ADMIN_PASSWORD` in
+   `.env` (the same values are used by the API provisioning service).
+3. Recreate the broker. On first boot `dynsec-entrypoint.sh` creates
+   `/mosquitto/data/dynamic-security.json` from the admin credentials and starts
+   Mosquitto with the plugin appended to the existing config.
+4. Start the API. It creates/repairs the shared `contech-shared` dynsec role for
+   `MQTT_USERNAME`, because the plugin applies default-deny ACLs to
+   `password_file` users too.
+
+The host-side bootstrap is also available:
+
+```bash
+bash scripts/provision-mqtt-dynsec.sh
+```
+
+Board clients are created by the API as `board_<roomId>` and receive only:
+
+```text
+home-automation/esp/<esp_id>/#        read/write/subscribe
+home-automation/esp/room/<roomId>/#   read/subscribe
+```
+
+The shared account remains broad during the migration. Do not remove it until
+every board has been re-provisioned with its per-board credentials.
+
 ## Manual test payload
 
 The API treats these as presence events. A live ESP is not required to verify

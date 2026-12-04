@@ -125,9 +125,14 @@ services:
       - ./mosquitto/data:/mosquitto/data
       - ./mosquitto/logs:/mosquitto/log
       - ./mosquitto/certs:/mosquitto/certs:ro
+    environment:
+      MQTT_DYN_SEC_ENABLED: ${MQTT_DYN_SEC_ENABLED:-false}
+      MQTT_DYN_SEC_ADMIN_USERNAME: ${MQTT_DYN_SEC_ADMIN_USERNAME:-contech-dynsec-admin}
+      MQTT_DYN_SEC_ADMIN_PASSWORD: ${MQTT_DYN_SEC_ADMIN_PASSWORD:-}
     networks:
       - contech-network
-    command: mosquitto -c /mosquitto/config/mosquitto.conf
+    # The wrapper keeps the existing config unless MQTT_DYN_SEC_ENABLED=true.
+    command: /mosquitto/dynsec-entrypoint.sh
     logging: *default-logging
 
   # Redis Cache (task scheduler queue + caching)

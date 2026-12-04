@@ -2,26 +2,40 @@
 
 **From:** Contech IoT Server  
 **Date:** 2026-12-04  
-**Subject:** Server-generated room secret is ready behind a feature flag
+**Subject:** Room secret and per-board MQTT credentials are ready behind feature flags
 
 ## TL;DR
 
-The server can now generate a per-room secret and return it once as
-`data.boardConfig.pwd`. The feature is **off by default** so this server
-release cannot break the current app.
+The server can now return a one-time `data.boardConfig` object containing the
+board's room secret and, when enabled, its own MQTT username/password:
 
-- Existing room creation/password behavior is unchanged while
-  `ROOM_SECRET_GENERATION_ENABLED=false`.
-- When enabled, the mobile app must forward `data.boardConfig.pwd` to the board
-  as `pwd` in the existing Configuration `POST /set` request.
-- The server never returns the bcrypt hash or the secret in room-list
-  responses.
-- No firmware change is required beyond accepting the `pwd` value the app
-  already sends.
+```json
+{
+  "pwd": "<room-secret>",
+  "mqtt_user": "board_<roomId>",
+  "mqtt_pass": "<mqtt-password>"
+}
+```
+
+Both features are **off by default**. This server release is safe to deploy
+without an app update.
+
+- `ROOM_SECRET_GENERATION_ENABLED=false` keeps the current room-password
+  behavior.
+- `MQTT_PER_BOARD_CREDENTIALS_ENABLED=false` keeps every board on the shared
+  MQTT account.
+- The mobile app change is limited to the board Configuration screen: forward
+  whichever fields are present in `boardConfig` to the existing `POST /set`
+  request.
+- The server never returns password hashes, and never stores the plaintext MQTT
+  password. Credentials are returned once.
+- Old boards and the old app keep working during the migration: the server
+  accepts both the legacy room password and the new room secret, and the shared
+  MQTT account remains valid.
 
 ## Exact REST contract
 
-### Create room (feature enabled)
+### Create room (features enabled)
 
 `POST /api/rooms-handler/rooms/create`
 
@@ -36,25 +50,37 @@ release cannot break the current app.
       "espId": "esp_6b12281e2144498969704990"
     },
     "boardConfig": {
-      "pwd": "<one-time-server-generated-secret>"
+      "pwd": "<one-time-room-secret>",
+      "mqtt_user": "board_6b12281e2144498969704990",
+      "mqtt_pass": "<one-time-mqtt-password>"
     }
   },
   "message": "Room created successfully"
 }
 ```
 
-Forward only `data.boardConfig.pwd` to the board. It is returned once; do not
-show it in the UI or log it.
+Forward the fields that are present to the board. Do not show them in the UI
+or log them. If `mqtt_user`/`mqtt_pass` are missing (because the feature is off
+or broker provisioning failed), the board should continue using the shared
+account exactly as it does today.
 
-### Rotate room credentials
+### Rotate credentials
 
 `POST /api/rooms-handler/rooms/:roomId/rotate-credentials`
 
-Optional body:
+Creator-only. Optional body:
 
 ```json
 { "scope": "room" }
 ```
+
+Accepted scopes:
+
+- `room` — rotate the room secret.
+- `mqtt` — rotate only the board's MQTT password.
+- `all` — rotate both. If MQTT rotation fails after the room secret was
+  rotated, the response is still `200` with `boardConfig.pwd` and a `warnings`
+  array; the board can use the shared account until MQTT is retried.
 
 Response:
 
@@ -64,7 +90,9 @@ Response:
   "data": {
     "roomId": "6b12281e2144498969704990",
     "boardConfig": {
-      "pwd": "<new-one-time-secret>"
+      "pwd": "<new-one-time-secret>",
+      "mqtt_user": "board_6b12281e2144498969704990",
+      "mqtt_pass": "<new-one-time-mqtt-password>"
     },
     "rotatedAt": "2026-12-04T02:00:00.000Z"
   },
@@ -72,22 +100,40 @@ Response:
 }
 ```
 
-Only the room creator can rotate. The previous secret stops working
-immediately.
+Only the room creator can rotate. The previous credential of the rotated scope
+stops working immediately. The legacy room password is not rotated by this
+endpoint.
 
 ### Existing password endpoint
 
-When the feature is enabled, `PUT /api/rooms-handler/rooms/:roomId/update-password`
-ignores the client-supplied `newPassword` and rotates the server-generated
-secret instead. It returns the same `data.boardConfig.pwd` shape.
+`PUT /api/rooms-handler/rooms/:roomId/update-password` remains the legacy app
+path. It updates the legacy client-supplied password only. It does **not**
+rotate the server-generated room secret, so an old app cannot invalidate a new
+board that already has the server secret. Use `rotate-credentials` for the new
+secret.
 
 ## Rollout
 
-1. App update: read `data.boardConfig.pwd` from create/rotate/update responses
-   and send it to the board.
-2. Enable `ROOM_SECRET_GENERATION_ENABLED=true` on the API.
-3. Verify a newly created room authenticates with the returned secret.
-4. Keep the old app path until all boards have been re-provisioned.
+1. App update: read `data.boardConfig` from create/rotate responses and forward
+   `pwd`, `mqtt_user`, and `mqtt_pass` to the board's Configuration `POST /set`.
+2. Firmware update: persist and use `mqtt_user`/`mqtt_pass` when present; fall
+   back to the existing shared account when absent.
+3. Enable `ROOM_SECRET_GENERATION_ENABLED=true` first and verify a new room.
+4. Enable `MQTT_DYN_SEC_ENABLED=true` on the broker and
+   `MQTT_PER_BOARD_CREDENTIALS_ENABLED=true` on the API only after the app and
+   firmware are ready.
+5. Keep the shared MQTT account valid until every board has been re-provisioned.
+
+## Security notes
+
+- Room secrets and MQTT passwords are returned once and never stored in
+  plaintext.
+- Room-list and admin responses contain no password hashes.
+- The MQTT ACL gives each board access only to its own
+  `home-automation/esp/<espId>/#` topics and its room's
+  `home-automation/esp/room/<roomId>/#` command topics.
+- The shared account remains broad during the transition; removing it is the
+  final cutover step.
 
 ---
 

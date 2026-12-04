@@ -179,8 +179,10 @@ async function setupAdminJS() {
           listProperties: ['name', 'type', 'apartment', 'creator', 'esp_component_connected', 'createdAt'],
           properties: {
             roomPassword: { isVisible: false },
+            roomSecretHash: { isVisible: false },
             roomSecretVersion: { isVisible: false },
-            roomSecretRotatedAt: { isVisible: false }
+            roomSecretRotatedAt: { isVisible: false },
+            mqttProvisioningError: { isVisible: false }
           }
         }
       },

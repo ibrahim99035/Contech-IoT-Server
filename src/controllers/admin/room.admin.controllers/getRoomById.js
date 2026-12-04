@@ -39,7 +39,7 @@ const getRoomById = async (req, res) => {
       onlineDevices: room.devices.filter(device => device.status === 'on').length,
       offlineDevices: room.devices.filter(device => device.status === 'off').length,
       activeUsers: room.users.filter(user => user.active).length,
-      hasPassword: !!room.roomPassword,
+      hasPassword: !!(room.roomPassword || room.roomSecretHash),
       deviceOrders: room.devices.map(device => ({
         name: device.name,
         type: device.type,

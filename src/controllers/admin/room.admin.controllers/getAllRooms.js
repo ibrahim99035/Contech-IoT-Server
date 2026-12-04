@@ -22,7 +22,7 @@ const getAllRooms = async (req, res) => {
       }, {}),
       roomsWithDevices: rooms.filter(room => room.devices.length > 0).length,
       roomsWithUsers: rooms.filter(room => room.users.length > 0).length,
-      roomsWithPasswords: rooms.filter(room => room.roomPassword).length,
+      roomsWithPasswords: rooms.filter(room => room.roomPassword || room.roomSecretHash).length,
       averageDevicesPerRoom: rooms.reduce((sum, room) => sum + room.devices.length, 0) / rooms.length || 0,
       averageUsersPerRoom: rooms.reduce((sum, room) => sum + room.users.length, 0) / rooms.length || 0,
       deviceStatusDistribution: rooms.reduce((acc, room) => {

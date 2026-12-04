@@ -5,6 +5,14 @@ const mongoose = require('mongoose');
 const { roomSchema } = require('../../../validation/roomValidation');
 const { checkRoomLimits } = require('../../../middleware/checkSubscriptionLimits');
 const { generateRoomSecret, isRoomSecretGenerationEnabled } = require('../../../utils/roomSecret');
+const logger = require('../../../config/logger');
+const {
+  isMqttProvisioningEnabled,
+  generateMqttPassword,
+  mqttUsernameForRoom,
+  provisionBoard,
+  deprovisionBoard
+} = require('../../../services/mqttProvisioning');
 
 exports.createRoom = async (req, res) => {
   let session = null;
@@ -53,6 +61,9 @@ exports.createRoom = async (req, res) => {
 
     const secretGenerationEnabled = isRoomSecretGenerationEnabled();
     const roomSecret = secretGenerationEnabled ? generateRoomSecret() : null;
+    const legacyRoomPassword = typeof req.body.roomPassword === 'string' && req.body.roomPassword
+      ? req.body.roomPassword
+      : null;
 
     const roomData = { 
       ...req.body, 
@@ -61,10 +72,22 @@ exports.createRoom = async (req, res) => {
       type: req.body.type || 'other',
     };
 
+    // Never trust these fields from the request body. The server owns the new
+    // room secret; a client-supplied legacy password is kept only so an old
+    // board can continue to authenticate during the transition.
+    delete roomData.roomPassword;
+    delete roomData.roomSecretHash;
+    delete roomData.mqttUsername;
+    delete roomData.mqttCredentialVersion;
+    delete roomData.mqttProvisioningStatus;
+    delete roomData.mqttProvisionedAt;
+    delete roomData.mqttProvisioningError;
+
     if (roomSecret) {
-      // The server owns the room secret; ignore any legacy client-supplied
-      // value. The pre-save hook hashes this before it reaches MongoDB.
-      roomData.roomPassword = roomSecret;
+      roomData.roomSecretHash = roomSecret;
+    }
+    if (legacyRoomPassword) {
+      roomData.roomPassword = legacyRoomPassword;
     }
 
     let roomIdCreated;
@@ -92,19 +115,96 @@ exports.createRoom = async (req, res) => {
       roomIdCreated = room._id;
     }
 
+    // Provision per-board MQTT credentials after the room exists. A broker or
+    // dynsec failure is deliberately soft: the room is still usable through
+    // the shared board account while the operator fixes provisioning.
+    let mqttCredentials = null;
+    if (isMqttProvisioningEnabled()) {
+      const mqttUsername = mqttUsernameForRoom(roomIdCreated.toString());
+      const mqttPassword = generateMqttPassword();
+      const createdRoom = await Room.findById(roomIdCreated);
+
+      try {
+        await provisionBoard({
+          roomId: roomIdCreated.toString(),
+          espId: createdRoom.esp_id,
+          username: mqttUsername,
+          password: mqttPassword
+        });
+
+        try {
+          createdRoom.mqttUsername = mqttUsername;
+          createdRoom.mqttCredentialVersion = (createdRoom.mqttCredentialVersion || 0) + 1;
+          createdRoom.mqttProvisioningStatus = 'ready';
+          createdRoom.mqttProvisionedAt = new Date();
+          createdRoom.mqttProvisioningError = undefined;
+          await createdRoom.save();
+          mqttCredentials = { mqtt_user: mqttUsername, mqtt_pass: mqttPassword };
+        } catch (saveError) {
+          // The broker client exists but the room could not record it. Remove
+          // the orphan rather than handing out credentials we cannot track.
+          logger.error('Failed to persist provisioned MQTT credentials', {
+            roomId: roomIdCreated.toString(),
+            error: saveError.message
+          });
+          try {
+            await deprovisionBoard({ roomId: roomIdCreated.toString(), username: mqttUsername });
+          } catch (cleanupError) {
+            logger.error('Failed to clean up orphaned MQTT board client', {
+              roomId: roomIdCreated.toString(),
+              error: cleanupError.message
+            });
+          }
+        }
+      } catch (provisionError) {
+        logger.warn('Per-board MQTT provisioning failed; using shared-account fallback', {
+          roomId: roomIdCreated.toString(),
+          error: provisionError.message
+        });
+        try {
+          await deprovisionBoard({ roomId: roomIdCreated.toString(), username: mqttUsername });
+        } catch (cleanupError) {
+          logger.warn('Could not clean up partial MQTT provisioning', {
+            roomId: roomIdCreated.toString(),
+            error: cleanupError.message
+          });
+        }
+        try {
+          createdRoom.mqttUsername = mqttUsername;
+          createdRoom.mqttProvisioningStatus = 'failed';
+          createdRoom.mqttProvisioningError = String(provisionError.message || provisionError).slice(0, 500);
+          await createdRoom.save();
+        } catch (saveError) {
+          logger.error('Failed to record MQTT provisioning failure', {
+            roomId: roomIdCreated.toString(),
+            error: saveError.message
+          });
+        }
+      }
+    }
+
     const populatedRoom = await Room.findById(roomIdCreated)
       .populate('users', 'name email')
       .populate('creator', 'name email');
 
-    // Never echo the full Room document: it contains the bcrypt hash. The
-    // boardConfig block is the only place a plaintext secret is returned.
+    // Never echo the full Room document: it contains credential hashes. The
+    // boardConfig block is the only place plaintext credentials are returned.
     const room = populatedRoom.toObject();
     delete room.roomPassword;
+    delete room.roomSecretHash;
+    delete room.mqttProvisioningError;
     room.espId = populatedRoom.esp_id;
 
+    const boardConfig = {};
+    if (roomSecret) boardConfig.pwd = roomSecret;
+    if (mqttCredentials) {
+      boardConfig.mqtt_user = mqttCredentials.mqtt_user;
+      boardConfig.mqtt_pass = mqttCredentials.mqtt_pass;
+    }
+
     const data = { room };
-    if (roomSecret) {
-      data.boardConfig = { pwd: roomSecret };
+    if (Object.keys(boardConfig).length > 0) {
+      data.boardConfig = boardConfig;
     }
 
     return res.status(201).json({

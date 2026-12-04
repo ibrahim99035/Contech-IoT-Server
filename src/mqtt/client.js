@@ -11,6 +11,7 @@ const net = require('net');
 const { context } = require('./context');
 const { SUBSCRIPTIONS } = require('./topics');
 const logger = require('../config/logger');
+const { ensureSharedAccount } = require('../services/mqttProvisioning');
 
 let embeddedBrokerServer = null;
 let embeddedBroker = null;
@@ -244,6 +245,19 @@ function subscribeAll() {
  */
 async function connectBroker(onMessage) {
   const brokerUrl = await resolveBrokerUrl();
+
+  // Dynamic security applies default-deny ACLs to password_file users too.
+  // Ensure the shared server/legacy-board account has its role before the API
+  // connects, otherwise every publish/subscribe is silently denied.
+  if (String(process.env.MQTT_DYN_SEC_ENABLED ?? 'false').toLowerCase() === 'true') {
+    try {
+      await ensureSharedAccount();
+      logger.info('Shared MQTT dynsec account is ready');
+    } catch (error) {
+      logger.error('Could not bootstrap the shared MQTT dynsec account', { error: error.message });
+    }
+  }
+
   const options = {
     clientId: `home-automation-server-${Math.random().toString(16).substring(2, 10)}`,
     username: process.env.MQTT_USERNAME,

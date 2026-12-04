@@ -3,5 +3,6 @@
 # Docker build context / build cache.
 *
 !Dockerfile
+!dynsec-entrypoint.sh
 !plugins
 !plugins/contech_presence.c

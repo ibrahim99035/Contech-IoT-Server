@@ -24,7 +24,7 @@ module.exports = (io) => {
       if (!room) {
         return next(new Error('Authentication failed: Room not found.'));
       }
-      if (room.roomPassword) {
+      if (room.roomPassword || room.roomSecretHash) {
         if (!roomPassword) {
           return next(new Error('Authentication failed: Room password required.'));
         }

@@ -20,7 +20,7 @@ const getRoomUsageAnalysis = async (req, res) => {
       activeDevices: room.devices.filter(device => device.activated).length,
       onlineDevices: room.devices.filter(device => device.status === 'on').length,
       activeUsers: room.users.filter(user => user.active).length,
-      hasPassword: !!room.roomPassword,
+      hasPassword: !!(room.roomPassword || room.roomSecretHash),
       deviceUtilization: room.devices.length > 0 ? (room.devices.filter(device => device.activated).length / room.devices.length * 100) : 0,
       deviceTypes: room.devices.reduce((acc, device) => {
         acc[device.type] = (acc[device.type] || 0) + 1;
