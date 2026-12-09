@@ -1,5 +1,6 @@
 const Device = require('../../../models/Device');
 const mongoose = require('mongoose');
+const accessService = require('../../../services/accessService');
 
 exports.updateDeviceName = async (req, res) => {
   try {
@@ -11,16 +12,17 @@ exports.updateDeviceName = async (req, res) => {
       return res.status(400).json({ message: 'Invalid device ID' });
     }
 
-    // Try to find the device and check for the creator
-    const device = await Device.findOne({ _id: deviceId, creator: req.user._id }).lean();
+    const device = await Device.findById(deviceId).lean();
     if (!device) {
-      return res.status(404).json({ message: 'Device not found or user is not authorized' });
+      return res.status(404).json({ message: 'Device not found' });
+    }
+
+    const access = req.deviceAccess || await accessService.resolveDeviceAccess(req.user, device._id);
+    if (!access || !accessService.hasPermission(access, accessService.PERMISSIONS.DEVICE_MANAGE)) {
+      return res.status(403).json({ message: 'You do not have permission to update this device' });
     }
 
     // Update the device name
-    device.name = name;
-
-    // Save the updated device
     const updatedDevice = await Device.findByIdAndUpdate(deviceId, { name }, { new: true });
 
     // Return the updated device

@@ -1,7 +1,10 @@
 const Room = require('../../../models/Room');
 const Apartment = require('../../../models/Apartment');
+const ApartmentMembership = require('../../../models/ApartmentMembership');
 const User = require('../../../models/User');
 const Device = require('../../../models/Device');
+const accessService = require('../../../services/accessService');
+const SubscriptionLimiter = require('../../../utils/subscriptionLimiter');
 const logger = require('../../../config/logger');
 /**
  * @desc    Assign users to a device
@@ -35,13 +38,15 @@ const assignUsersToDevice = async (req, res) => {
       }
       
   
-      // Check if requesting user is the creator of the device
-      // Using strict string comparison to ensure correct matching
-      if (device.creator.toString() !== requestingUserId.toString()) {
-        
+      // Check the central access layer. Organization managers and unit
+      // managers can assign users without being the device creator.
+      const access = req.deviceAccess ||
+        await accessService.resolveDeviceAccess(req.user, device._id);
+      if (!access ||
+        !accessService.hasPermission(access, accessService.PERMISSIONS.RESIDENT_MANAGE)) {
         return res.status(403).json({
           success: false,
-          message: 'Access denied. Only device creator can assign users',
+          message: 'Access denied. You cannot assign users to this device',
         });
       }
   
@@ -86,6 +91,25 @@ const assignUsersToDevice = async (req, res) => {
         processResults.assignmentDetails.invalidUsers = missingUserIds;
       }
   
+      // Assigning a device cascades to the room and unit, so enforce the
+      // resident allowance for users who are not already unit members.
+      const apartmentMemberIds = new Set(apartment.members.map(id => String(id)));
+      const newApartmentUsers = users.filter(user => !apartmentMemberIds.has(String(user._id)));
+      if (newApartmentUsers.length > 0) {
+        const limit = await SubscriptionLimiter.canAddResident(apartment._id, newApartmentUsers.length);
+        if (!limit.canAssign) {
+          return res.status(403).json({
+            success: false,
+            message: limit.message,
+            code: 'LIMIT_REACHED',
+            current: limit.current,
+            pendingInvites: limit.pendingInvites,
+            limits: { membersPerApartment: limit.limit },
+            billingAccount: limit.billingAccount
+          });
+        }
+      }
+
       // Proceed with valid users only
       for (const user of users) {
         const userId = user._id.toString();
@@ -130,6 +154,25 @@ const assignUsersToDevice = async (req, res) => {
         }
       }
   
+      // Ensure every assigned user has an explicit unit membership so the
+      // access service can authorize them even when they are not the creator.
+      for (const user of users) {
+        await ApartmentMembership.updateOne(
+          { apartment: apartment._id, user: user._id },
+          {
+            $set: {
+              role: 'resident',
+              status: 'active',
+              source: 'admin',
+              invitedBy: req.user._id,
+              joinedAt: new Date(),
+              movedOutAt: undefined
+            }
+          },
+          { upsert: true }
+        );
+      }
+
       // Save all updated documents
       if (processResults.assignmentDetails.addedToApartment.length > 0) {
         await apartment.save();

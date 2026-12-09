@@ -9,6 +9,9 @@ const subscriptionPlanSchema = new mongoose.Schema({
   features: [{ type: String }], // List of features included in the plan
   trialPeriod: { type: Number, default: 0 }, // Trial days
   status: { type: String, enum: ['active', 'inactive'], default: 'active' },
+  // Hidden plans (for example enterprise/custom) remain usable by admins but
+  // are not returned by the public plans endpoint.
+  isPublic: { type: Boolean, default: true },
 }, { timestamps: true });
 
 // ===== Payment Schema =====
@@ -24,7 +27,18 @@ const paymentSchema = new mongoose.Schema({
 
 // ===== Subscription Schema =====
 const subscriptionSchema = new mongoose.Schema({
-  user: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+  // A subscription belongs to exactly one billing account: a user (personal
+  // homeowner) or an organization (landlord portfolio).
+  user: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    required: function requiredWithoutOrganization() { return !this.organization; }
+  },
+  organization: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Organization',
+    required: function requiredWithoutUser() { return !this.user; }
+  },
   subscriptionPlan: { type: mongoose.Schema.Types.ObjectId, ref: 'SubscriptionPlan', required: true },
   status: { type: String, enum: ['active', 'canceled', 'expired'], default: 'active' },
   startDate: { type: Date, default: Date.now },
@@ -32,6 +46,17 @@ const subscriptionSchema = new mongoose.Schema({
   autoRenew: { type: Boolean, default: true },
   cancellationReason: { type: String },
 }, { timestamps: true });
+
+// One active subscription per billing account. Partial expressions keep the
+// two account types independent.
+subscriptionSchema.index(
+  { user: 1 },
+  { unique: true, partialFilterExpression: { user: { $type: 'objectId' } }, name: 'one_subscription_per_user' }
+);
+subscriptionSchema.index(
+  { organization: 1 },
+  { unique: true, partialFilterExpression: { organization: { $type: 'objectId' } }, name: 'one_subscription_per_organization' }
+);
 
 // ===== Invoice Schema =====
 const invoiceSchema = new mongoose.Schema({

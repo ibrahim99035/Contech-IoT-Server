@@ -1,6 +1,7 @@
 const Device = require('../../../models/Device');
 const mongoose = require('mongoose');
 const crypto = require('crypto');
+const accessService = require('../../../services/accessService');
 
 exports.updateComponentNumber = async (req, res) => {
   try {
@@ -16,8 +17,9 @@ exports.updateComponentNumber = async (req, res) => {
       return res.status(404).json({ message: 'Device not found' });
     }
 
-    if (device.creator.toString() !== req.user._id.toString()) {
-      return res.status(403).json({ message: 'Only the creator can update the component number.' });
+    const access = req.deviceAccess || await accessService.resolveDeviceAccess(req.user, device._id);
+    if (!access || !accessService.hasPermission(access, accessService.PERMISSIONS.DEVICE_MANAGE)) {
+      return res.status(403).json({ message: 'You do not have permission to update this device.' });
     }
 
     // Hash the component number before saving

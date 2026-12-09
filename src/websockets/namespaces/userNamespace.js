@@ -3,6 +3,7 @@ const User = require('../../models/User');
 const userHandlers = require('../handlers/userHandlers');
 const { joinUserDeviceRooms } = require('../utils/deviceRooms');
 const { joinUserRooms, emitRoomEspStatuses } = require('../utils/roomUtils');
+const accessService = require('../../services/accessService');
 const logger = require('../../config/logger');
 
 module.exports = (io) => {
@@ -72,11 +73,10 @@ module.exports = (io) => {
           return socket.emit('error', { message: 'Device not found' });
         }
 
-        // Access check
-        const isUserAccess = device.users.some(u => u.equals(socket.user._id));
-        const isCreatorAccess = device.creator.equals(socket.user._id);
-
-        if (!isUserAccess && !isCreatorAccess) {
+        // Access check through the central authorization layer.
+        const access = await accessService.resolveDeviceAccess(socket.user, device._id);
+        if (!access ||
+          !accessService.hasPermission(access, accessService.PERMISSIONS.UNIT_READ)) {
           return socket.emit('error', { message: 'Access denied to device' });
         }
 

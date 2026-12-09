@@ -3,6 +3,7 @@ const Apartment = require('../../../models/Apartment');
 const Device = require('../../../models/Device');
 const mongoose = require('mongoose');
 const logger = require('../../../config/logger');
+const accessService = require('../../../services/accessService');
 const {
   isMqttProvisioningEnabled,
   deprovisionBoard,
@@ -20,8 +21,9 @@ exports.deleteRoom = async (req, res) => {
     return res.status(404).json({ message: 'Room not found' });
   }
 
-  if (room.creator.toString() !== req.user._id.toString()) {
-    return res.status(403).json({ message: 'Only the creator can delete the room' });
+  const access = req.roomAccess || await accessService.resolveRoomAccess(req.user, room._id);
+  if (!access || !accessService.hasPermission(access, accessService.PERMISSIONS.ROOM_MANAGE)) {
+    return res.status(403).json({ message: 'You do not have permission to delete this room' });
   }
 
   let session = null;

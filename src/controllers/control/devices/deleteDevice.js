@@ -7,6 +7,7 @@ const Device = require('../../../models/Device');
 const Room = require('../../../models/Room');
 const Task = require('../../../models/Task');
 const mongoose = require('mongoose');
+const accessService = require('../../../services/accessService');
 
 /**
  * Deletes a device and removes all references to it from rooms and tasks
@@ -52,10 +53,11 @@ exports.deleteDevice = async (req, res) => {
       });
     }
 
-    if (device.creator.toString() !== req.user._id.toString()) {
+    const access = req.deviceAccess || await accessService.resolveDeviceAccess(req.user, device._id);
+    if (!access || !accessService.hasPermission(access, accessService.PERMISSIONS.DEVICE_MANAGE)) {
       return res.status(403).json({
         success: false,
-        message: 'Permission denied: only the device creator can delete it',
+        message: 'Permission denied: you cannot delete this device',
         code: 'PERMISSION_DENIED'
       });
     }

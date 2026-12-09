@@ -1,64 +1,67 @@
 const logger = require('../../../config/logger');
 const Apartment = require('../../../models/Apartment');
+const ApartmentMembership = require('../../../models/ApartmentMembership');
 const Room = require('../../../models/Room');
 const Device = require('../../../models/Device');
+const User = require('../../../models/User');
 const mongoose = require('mongoose');
+const accessService = require('../../../services/accessService');
 
 exports.removeMember = async (req, res) => {
   try {
     const { apartmentId, memberId } = req.params;
-    
-    // Validate ObjectIds
+
     if (!mongoose.Types.ObjectId.isValid(apartmentId) || !mongoose.Types.ObjectId.isValid(memberId)) {
       return res.status(400).json({ message: 'Invalid apartment or member ID' });
     }
 
-    // Find the apartment
     const apartment = await Apartment.findById(apartmentId);
-    
-    // Check if apartment exists
     if (!apartment) {
       return res.status(404).json({ message: 'Apartment not found' });
     }
-    
-    // Check if the current user is the creator of the apartment
-    if (!apartment.creator.equals(req.user._id)) {
-      return res.status(403).json({ message: 'Only the creator can remove members' });
+
+    const access = req.apartmentAccess ||
+      await accessService.resolveApartmentAccess(req.user, apartment._id);
+    if (!access ||
+      !accessService.hasPermission(access, accessService.PERMISSIONS.RESIDENT_MANAGE)) {
+      return res.status(403).json({ message: 'You do not have permission to remove members' });
     }
-    
-    // Check if trying to remove the creator (which is not allowed)
+
     if (apartment.creator.equals(memberId)) {
       return res.status(403).json({ message: 'Cannot remove the creator from the apartment' });
     }
-    
-    // Check if the member exists in the apartment
+
     if (!apartment.members.some(member => member.equals(memberId))) {
       return res.status(404).json({ message: 'Member not found in this apartment' });
     }
-    
-    // Remove the member from the apartment
+
     apartment.members = apartment.members.filter(member => !member.equals(memberId));
-    
-    // Get all rooms in this apartment
+    await apartment.save();
+
+    await ApartmentMembership.updateOne(
+      { apartment: apartment._id, user: memberId },
+      {
+        $set: {
+          status: 'moved_out',
+          movedOutAt: new Date()
+        }
+      }
+    );
+
     const rooms = await Room.find({ apartment: apartmentId });
-    
-    // Remove the member from all rooms in this apartment
     for (const room of rooms) {
       room.users = room.users.filter(user => !user.equals(memberId));
       await room.save();
-      
-      // Get all devices in this room and remove the member from them
-      const devices = await Device.find({ room: room._id });
-      for (const device of devices) {
-        device.users = device.users.filter(user => !user.equals(memberId));
-        await device.save();
-      }
+
+      await Device.updateMany(
+        { room: room._id },
+        { $pull: { users: memberId } }
+      );
     }
-    
-    // Save the updated apartment
-    await apartment.save();
-    
-    res.status(200).json({ 
+
+    await User.updateOne({ _id: memberId }, { $pull: { apartments: apartment._id } });
+
+    res.status(200).json({
       message: 'Member removed successfully from apartment, rooms, and devices',
       apartment: {
         id: apartment._id,
@@ -66,12 +69,11 @@ exports.removeMember = async (req, res) => {
         membersCount: apartment.members.length
       }
     });
-    
   } catch (error) {
     logger.error('Error removing member:', error);
-    res.status(500).json({ 
-      message: 'Error removing member from apartment', 
-      error: error.message 
+    res.status(500).json({
+      message: 'Error removing member from apartment',
+      error: error.message
     });
   }
 };

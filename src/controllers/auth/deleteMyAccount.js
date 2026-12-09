@@ -8,8 +8,13 @@ const User = require('../../models/User');
 const Device = require('../../models/Device');
 const Task = require('../../models/Task');
 const Apartment = require('../../models/Apartment');
+const ApartmentMembership = require('../../models/ApartmentMembership');
+const Organization = require('../../models/Organization');
+const OrganizationMember = require('../../models/OrganizationMember');
+const Invitation = require('../../models/Invitation');
 const Room = require('../../models/Room');
 const mongoose = require('mongoose');
+const { supportsTransactions } = require('../../utils/transactionSupport');
 
 /**
  * Delete user account and cleanup related data
@@ -22,15 +27,43 @@ const mongoose = require('mongoose');
  * @returns {Object} JSON response with success message or error
  */
 exports.deleteMyAccount = async (req, res) => {
-  let session;
+  let session = null;
+
+  const rollback = async () => {
+    if (!session) return;
+    try {
+      if (session.inTransaction()) await session.abortTransaction();
+    } finally {
+      session.endSession();
+    }
+  };
+
+  const commit = async () => {
+    if (!session) return;
+    try {
+      await session.commitTransaction();
+    } finally {
+      session.endSession();
+    }
+  };
 
   try {
-    session = await mongoose.startSession();
-    session.startTransaction();
+    // Standalone MongoDB does not support transactions. Only use a session when
+    // the deployment is a replica set / sharded cluster; otherwise write without
+    // a session so local development and tests keep working.
+    const useTransactions = await supportsTransactions();
+    if (useTransactions) {
+      try {
+        session = await mongoose.startSession();
+        await session.startTransaction();
+      } catch (txError) {
+        try { session.endSession(); } catch (e) { /* ignore */ }
+        session = null;
+      }
+    }
     // Check authentication
     if (!req.user?._id) {
-      await session.abortTransaction();
-      session.endSession();
+      await rollback();
       return res.status(401).json({
         success: false,
         message: 'Authentication required',
@@ -43,12 +76,28 @@ exports.deleteMyAccount = async (req, res) => {
     // Find the user to ensure they exist
     const user = await User.findById(userId);
     if (!user) {
-      await session.abortTransaction();
-      session.endSession();
+      await rollback();
       return res.status(404).json({
         success: false,
         message: 'User not found',
         code: 'USER_NOT_FOUND'
+      });
+    }
+
+    // An active portfolio must be transferred or archived before its owner can
+    // delete their account. Silently orphaning a landlord portfolio would break
+    // billing and every unit's authorization chain.
+    const ownedOrganizations = await Organization.find({
+      owner: userId,
+      status: 'active'
+    }).select('name');
+    if (ownedOrganizations.length > 0) {
+      await rollback();
+      return res.status(409).json({
+        success: false,
+        message: 'Transfer ownership or archive your portfolio before deleting your account.',
+        code: 'ORGANIZATION_OWNERSHIP_TRANSFER_REQUIRED',
+        organizations: ownedOrganizations.map(org => ({ _id: org._id, name: org.name }))
       });
     }
 
@@ -98,45 +147,125 @@ exports.deleteMyAccount = async (req, res) => {
       { session }
     );
 
-    // Clean up apartments
-    // For apartments the user has access to
-    if (user.apartments && user.apartments.length > 0) {
-      for (const apartmentId of user.apartments) {
-        const apartment = await Apartment.findById(apartmentId);
-        
-        if (apartment) {
-          // If user is the owner of the apartment
-          if (apartment.owner && apartment.owner.toString() === userId.toString()) {
-            // Check if there are other users with access
-            const occupants = await User.find({ apartments: apartmentId, _id: { $ne: userId } });
-            
-            if (occupants.length > 0) {
-              // Transfer ownership to the first occupant
-              apartment.owner = occupants[0]._id;
-              await apartment.save({ session });
-            } else {
-              // Delete the apartment and associated rooms if no other users
-              await Room.deleteMany({ apartment: apartmentId }, { session });
-              await Apartment.findByIdAndDelete(apartmentId, { session });
-            }
-          } else {
-            // User is not the owner, just remove the reference
-            // Check if apartment.users exists before using filter
-            if (apartment.users && Array.isArray(apartment.users)) {
-              apartment.users = apartment.users.filter(id => !id.equals(userId));
-              await apartment.save({ session });
-            }
-          }
+    // Clean up apartments the user owns or belongs to. Apartment.creator is the
+    // real ownership field; the old code incorrectly looked for apartment.owner.
+    const userApartments = await Apartment.find({
+      $or: [{ creator: userId }, { members: userId }]
+    });
+
+    for (const apartment of userApartments) {
+      // Organization units belong to the portfolio, not to the manager. Never
+      // delete or transfer them as personal property when a manager leaves.
+      if (apartment.organization) {
+        const organization = await Organization.findById(apartment.organization).select('owner');
+        if (String(apartment.creator) === String(userId) && organization) {
+          apartment.creator = organization.owner;
+        }
+        apartment.members = apartment.members.filter(
+          id => String(id) !== String(userId)
+        );
+        await apartment.save({ session });
+
+        await ApartmentMembership.updateOne(
+          { apartment: apartment._id, user: userId },
+          { $set: { status: 'moved_out', movedOutAt: new Date() } },
+          { session }
+        );
+
+        const rooms = await Room.find({ apartment: apartment._id }).select('_id');
+        const roomIds = rooms.map(room => room._id);
+        await Room.updateMany(
+          { apartment: apartment._id },
+          { $pull: { users: userId } },
+          { session }
+        );
+        if (roomIds.length > 0) {
+          await Device.updateMany(
+            { room: { $in: roomIds } },
+            { $pull: { users: userId } },
+            { session }
+          );
+        }
+        continue;
+      }
+
+      if (String(apartment.creator) === String(userId)) {
+        const otherMemberships = await ApartmentMembership.find({
+          apartment: apartment._id,
+          user: { $ne: userId },
+          status: 'active'
+        }).sort({ role: 1, joinedAt: 1 });
+
+        if (otherMemberships.length > 0) {
+          // Transfer the personal unit to an existing member.
+          const newOwner = otherMemberships[0];
+          apartment.creator = newOwner.user;
+          apartment.members = apartment.members.filter(
+            id => String(id) !== String(userId)
+          );
+          await apartment.save({ session });
+          newOwner.role = 'owner';
+          newOwner.joinedAt = newOwner.joinedAt || new Date();
+          await newOwner.save({ session });
+        } else {
+          // No one else has access: remove the unit and its dependent records.
+          const rooms = await Room.find({ apartment: apartment._id }).select('_id');
+          const roomIds = rooms.map(room => room._id);
+          await Device.deleteMany({ room: { $in: roomIds } }, { session });
+          await Room.deleteMany({ apartment: apartment._id }, { session });
+          await ApartmentMembership.deleteMany({ apartment: apartment._id }, { session });
+          await Invitation.deleteMany({ apartment: apartment._id }, { session });
+          await Apartment.findByIdAndDelete(apartment._id, { session });
+        }
+      } else {
+        // User is a resident/manager of someone else's unit: revoke access.
+        apartment.members = apartment.members.filter(
+          id => String(id) !== String(userId)
+        );
+        await apartment.save({ session });
+
+        await ApartmentMembership.updateOne(
+          { apartment: apartment._id, user: userId },
+          { $set: { status: 'moved_out', movedOutAt: new Date() } },
+          { session }
+        );
+
+        const rooms = await Room.find({ apartment: apartment._id }).select('_id');
+        const roomIds = rooms.map(room => room._id);
+        await Room.updateMany(
+          { apartment: apartment._id },
+          { $pull: { users: userId } },
+          { session }
+        );
+        if (roomIds.length > 0) {
+          await Device.updateMany(
+            { room: { $in: roomIds } },
+            { $pull: { users: userId } },
+            { session }
+          );
         }
       }
     }
+
+    // Revoke non-owner portfolio memberships and pending invitations. Owner
+    // portfolios were handled by the guard above.
+    await OrganizationMember.deleteMany({ user: userId }, { session });
+    await ApartmentMembership.updateMany(
+      { user: userId, status: 'active' },
+      { $set: { status: 'moved_out', movedOutAt: new Date() } },
+      { session }
+    );
+    await Invitation.updateMany(
+      { invitedBy: userId, status: 'pending' },
+      { $set: { status: 'revoked', revokedAt: new Date() } },
+      { session }
+    );
 
     // Finally, delete the user account
     await User.findByIdAndDelete(userId, { session });
 
     // Commit the transaction
-    await session.commitTransaction();
-    session.endSession();
+    await commit();
 
     // Return success response
     res.status(200).json({
@@ -144,12 +273,7 @@ exports.deleteMyAccount = async (req, res) => {
       message: 'Your account has been successfully deleted'
     });
   } catch (error) {
-    if (session) {
-      if (session.inTransaction()) {
-        await session.abortTransaction();
-      }
-      session.endSession();
-    }
+    await rollback();
 
     logger.error('Error deleting user account:', error);
     res.status(500).json({

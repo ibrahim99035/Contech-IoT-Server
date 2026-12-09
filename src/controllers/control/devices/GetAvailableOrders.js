@@ -6,6 +6,7 @@
 const Device = require('../../../models/Device');
 const Room = require('../../../models/Room'); // Import Room model
 const mongoose = require('mongoose'); // Import mongoose for ObjectId validation
+const accessService = require('../../../services/accessService');
  
 /**
  * Gets available orders (1-6) for a specific room and returns current device order
@@ -68,12 +69,12 @@ exports.getAvailableOrders = async (req, res) => {
       });
     }
 
-    // Verify user permission (only room creator can manage device orders)
-    // This uses the 'creator' field from the directly fetched 'room' object.
-    if (room.creator.toString() !== req.user._id.toString()) {
+    // Verify user permission through the central access layer.
+    const access = req.roomAccess || await accessService.resolveRoomAccess(req.user, room._id);
+    if (!access || !accessService.hasPermission(access, accessService.PERMISSIONS.DEVICE_MANAGE)) {
       return res.status(403).json({
         success: false,
-        message: 'Permission denied: only the room creator can manage device orders',
+        message: 'Permission denied: you cannot manage device orders in this room',
         code: 'PERMISSION_DENIED'
       });
     }

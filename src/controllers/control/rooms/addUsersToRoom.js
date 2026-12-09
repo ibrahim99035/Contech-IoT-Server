@@ -1,8 +1,12 @@
 const logger = require('../../../config/logger');
 const Room = require('../../../models/Room');
 const Apartment = require('../../../models/Apartment');
+const ApartmentMembership = require('../../../models/ApartmentMembership');
 const User = require('../../../models/User');
 const mongoose = require('mongoose');
+const accessService = require('../../../services/accessService');
+const SubscriptionLimiter = require('../../../utils/subscriptionLimiter');
+const { supportsTransactions } = require('../../../utils/transactionSupport');
 
 /**
  * Add users to a room
@@ -20,19 +24,48 @@ const mongoose = require('mongoose');
  * @returns {Object} JSON response with details about added users
  */
 exports.addUsersToRoom = async (req, res) => {
-  let session;
+  let session = null;
+
+  const rollback = async () => {
+    if (!session) return;
+    try {
+      if (session.inTransaction()) await session.abortTransaction();
+    } finally {
+      session.endSession();
+    }
+  };
+
+  const commit = async () => {
+    if (!session) return;
+    try {
+      await session.commitTransaction();
+    } finally {
+      session.endSession();
+    }
+  };
 
   try {
-    session = await mongoose.startSession();
-    session.startTransaction();
+    // Standalone MongoDB does not support multi-document transactions. Only use
+    // a session when the deployment is a replica set / sharded cluster;
+    // otherwise write without a session so local development and tests keep
+    // working instead of failing with IllegalOperation.
+    const useTransactions = await supportsTransactions();
+    if (useTransactions) {
+      try {
+        session = await mongoose.startSession();
+        await session.startTransaction();
+      } catch (txError) {
+        try { session.endSession(); } catch (e) { /* ignore */ }
+        session = null;
+      }
+    }
 
     const roomId = req.params.id;
     let { userIds } = req.body;
     
     // Validate room ID
     if (!mongoose.Types.ObjectId.isValid(roomId)) {
-      await session.abortTransaction();
-      session.endSession();
+      await rollback();
       return res.status(400).json({
         success: false,
         message: 'Invalid room ID format',
@@ -42,8 +75,7 @@ exports.addUsersToRoom = async (req, res) => {
     
     // Validate userIds input
     if (!userIds || !Array.isArray(userIds) || userIds.length === 0) {
-      await session.abortTransaction();
-      session.endSession();
+      await rollback();
       return res.status(400).json({
         success: false,
         message: 'userIds must be a non-empty array',
@@ -58,8 +90,7 @@ exports.addUsersToRoom = async (req, res) => {
     
     // Check if any valid userIds remain after filtering
     if (validUserIds.length === 0) {
-      await session.abortTransaction();
-      session.endSession();
+      await rollback();
       return res.status(400).json({
         success: false,
         message: 'No valid user IDs provided',
@@ -70,8 +101,7 @@ exports.addUsersToRoom = async (req, res) => {
     // Find room with session
     const room = await Room.findById(roomId).session(session);
     if (!room) {
-      await session.abortTransaction();
-      session.endSession();
+      await rollback();
       return res.status(404).json({
         success: false,
         message: 'Room not found',
@@ -79,13 +109,14 @@ exports.addUsersToRoom = async (req, res) => {
       });
     }
     
-    // Check permission
-    if (room.creator.toString() !== req.user._id.toString()) {
-      await session.abortTransaction();
-      session.endSession();
+    // Check permission through the central access layer. This lets an
+    // organization manager manage rooms they did not personally create.
+    const access = req.roomAccess || await accessService.resolveRoomAccess(req.user, room._id);
+    if (!access || !accessService.hasPermission(access, accessService.PERMISSIONS.RESIDENT_MANAGE)) {
+      await rollback();
       return res.status(403).json({
         success: false,
-        message: 'Permission denied: Only the creator can add users to this room',
+        message: 'Permission denied: you cannot add users to this room',
         data: null
       });
     }
@@ -93,8 +124,7 @@ exports.addUsersToRoom = async (req, res) => {
     // Fetch the apartment
     const apartment = await Apartment.findById(room.apartment).session(session);
     if (!apartment) {
-      await session.abortTransaction();
-      session.endSession();
+      await rollback();
       return res.status(404).json({
         success: false,
         message: 'Associated apartment not found',
@@ -108,8 +138,7 @@ exports.addUsersToRoom = async (req, res) => {
     const nonExistentUserIds = validUserIds.filter(id => !existingUserIds.includes(id));
     
     if (nonExistentUserIds.length > 0) {
-      await session.abortTransaction();
-      session.endSession();
+      await rollback();
       return res.status(400).json({
         success: false,
         message: 'One or more user IDs do not exist',
@@ -126,8 +155,7 @@ exports.addUsersToRoom = async (req, res) => {
 
     // Check if any users remain to be added after filtering
     if (filteredUserIds.length === 0) {
-      await session.abortTransaction();
-      session.endSession();
+      await rollback();
       return res.status(400).json({
         success: false,
         message: 'No valid users to add (creator cannot be added as a user)',
@@ -142,8 +170,24 @@ exports.addUsersToRoom = async (req, res) => {
     // Identify users who are not apartment members yet
     const newToApartment = filteredUserIds.filter(id => !apartmentMembers.includes(id));
     
-    // Add new users to apartment if they're not already members
+    // Adding room users can also add them to the apartment, so enforce the
+    // resident allowance and create explicit unit memberships.
     if (newToApartment.length > 0) {
+      const limit = await SubscriptionLimiter.canAddResident(apartment._id, newToApartment.length);
+      if (!limit.canAssign) {
+        await rollback();
+        return res.status(403).json({
+          success: false,
+          message: limit.message,
+          code: 'LIMIT_REACHED',
+          current: limit.current,
+          pendingInvites: limit.pendingInvites,
+          limits: { membersPerApartment: limit.limit },
+          billingAccount: limit.billingAccount,
+          data: null
+        });
+      }
+
       // Add users to apartment members
       apartment.members = [...apartment.members, ...newToApartment.map(id => new mongoose.Types.ObjectId(id))];
       await apartment.save({ session });
@@ -158,6 +202,25 @@ exports.addUsersToRoom = async (req, res) => {
       }
     }
 
+    // Ensure every user in this room has an explicit unit membership, even if
+    // they were already in the legacy members array.
+    for (const userId of filteredUserIds) {
+      await ApartmentMembership.updateOne(
+        { apartment: apartment._id, user: userId },
+        {
+          $set: {
+            role: 'resident',
+            status: 'active',
+            source: 'admin',
+            invitedBy: req.user._id,
+            joinedAt: new Date(),
+            movedOutAt: undefined
+          }
+        },
+        { upsert: true, session }
+      );
+    }
+
     // Convert existing room users to strings for comparison
     const existingRoomUsers = room.users.map(id => id.toString());
 
@@ -166,8 +229,7 @@ exports.addUsersToRoom = async (req, res) => {
 
     // Check if there are any new users to add to the room
     if (newToRoom.length === 0) {
-      await session.commitTransaction();
-      session.endSession();
+      await commit();
       return res.status(200).json({
         success: true,
         message: 'All valid users are already in the room',
@@ -186,8 +248,7 @@ exports.addUsersToRoom = async (req, res) => {
     const updatedRoom = await room.save({ session });
 
     // Commit the transaction
-    await session.commitTransaction();
-    session.endSession();
+    await commit();
 
     // Return success response with detailed information
     return res.status(200).json({
@@ -207,12 +268,7 @@ exports.addUsersToRoom = async (req, res) => {
     });
 
   } catch (error) {
-    if (session) {
-      if (session.inTransaction()) {
-        await session.abortTransaction();
-      }
-      session.endSession();
-    }
+    await rollback();
     logger.error('Error adding users to room:', error);
     return res.status(500).json({
       success: false,

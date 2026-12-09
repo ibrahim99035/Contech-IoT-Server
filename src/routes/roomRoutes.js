@@ -15,6 +15,11 @@ const { rotateCredentials } = require('../controllers/control/rooms/rotateCreden
 
 // Middleware for authentication (Ensures user is authenticated)
 const { protect } = require('../middleware/authMiddleware');
+const {
+  requireApartmentAccess,
+  requireRoomAccess
+} = require('../middleware/accessMiddleware');
+const { PERMISSIONS } = require('../services/accessService');
 
 const { checkRoomLimits } = require('../middleware/checkSubscriptionLimits');
 
@@ -191,16 +196,16 @@ const { checkRoomLimits } = require('../middleware/checkSubscriptionLimits');
  *       200: { description: Room password updated }
  */
 
-router.post('/rooms/create', protect, checkRoomLimits, createRoom);
-router.put('/rooms/:id/update-name', protect, updateRoomName);
-router.put('/rooms/:id/add-users', protect, addUsersToRoom);
+router.post('/rooms/create', protect, requireApartmentAccess(PERMISSIONS.ROOM_MANAGE), checkRoomLimits, createRoom);
+router.put('/rooms/:id/update-name', protect, requireRoomAccess(PERMISSIONS.ROOM_MANAGE), updateRoomName);
+router.put('/rooms/:id/add-users', protect, requireRoomAccess(PERMISSIONS.RESIDENT_MANAGE), addUsersToRoom);
 router.get('/rooms/user/get-all', protect, getRoomsByUser);
-router.get('/rooms/apartment/:apartmentId', protect, getRoomsByApartment);
-router.delete('/rooms/delete/:id', protect, deleteRoom);
-router.get('/rooms/get-users/:roomId', protect, getUsersByRoom);
-router.put('/rooms/remove-user/:roomId', protect, removeUsersFromRoom);
+router.get('/rooms/apartment/:apartmentId', protect, requireApartmentAccess(PERMISSIONS.UNIT_READ), getRoomsByApartment);
+router.delete('/rooms/delete/:id', protect, requireRoomAccess(PERMISSIONS.ROOM_MANAGE), deleteRoom);
+router.get('/rooms/get-users/:roomId', protect, requireRoomAccess(PERMISSIONS.UNIT_READ), getUsersByRoom);
+router.put('/rooms/remove-user/:roomId', protect, requireRoomAccess(PERMISSIONS.RESIDENT_MANAGE), removeUsersFromRoom);
 router.put('/rooms/exit-room/:roomId', protect, exitRoom);
-router.put('/rooms/:roomId/update-password', protect, updateRoomPassword);
-router.post('/rooms/:roomId/rotate-credentials', protect, rotateCredentials);
+router.put('/rooms/:roomId/update-password', protect, requireRoomAccess(PERMISSIONS.CREDENTIAL_ROTATE), updateRoomPassword);
+router.post('/rooms/:roomId/rotate-credentials', protect, requireRoomAccess(PERMISSIONS.CREDENTIAL_ROTATE), rotateCredentials);
 
 module.exports = router;

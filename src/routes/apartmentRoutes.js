@@ -12,8 +12,20 @@ const { exitApartment } = require('../controllers/control/apartments/exitApartme
 
 // Middleware for authentication (Ensures user is authenticated)
 const { protect } = require('../middleware/authMiddleware');
+const { requireApartmentAccess, requireFeature } = require('../middleware/accessMiddleware');
+const { PERMISSIONS } = require('../services/accessService');
+const { validate } = require('../middleware/validate');
+const { inviteResidentSchema } = require('../validation/organizationValidation');
+const residentController = require('../controllers/organizations/residentController');
+const features = require('../config/features');
 
 const { checkApartmentLimits } = require('../middleware/checkSubscriptionLimits');
+
+const requireOrgInvites = requireFeature(
+  features.isOrgInvitesEnabled,
+  'ORG_INVITES_DISABLED',
+  'Organization invitations are not enabled'
+);
 
 /**
  * @openapi
@@ -147,11 +159,12 @@ const { checkApartmentLimits } = require('../middleware/checkSubscriptionLimits'
 
 router.post('/apartments/create-apartment', protect, checkApartmentLimits, createApartment);
 router.get('/apartments/member', protect, getApartmentsByMember);
-router.put('/apartments/assign-members', protect, assignMembers);
-router.put('/apartments/update-name', protect, updateApartmentName);
-router.delete('/apartments/delete/:id', protect, deleteApartment);
-router.get('/apartments/:id/members', protect, getApartmentMembers);
-router.delete('/apartments/:apartmentId/remover-member/:memberId', protect, removeMember);
+router.put('/apartments/assign-members', protect, requireApartmentAccess(PERMISSIONS.RESIDENT_MANAGE), assignMembers);
+router.put('/apartments/update-name', protect, requireApartmentAccess(PERMISSIONS.UNIT_UPDATE), updateApartmentName);
+router.delete('/apartments/delete/:id', protect, requireApartmentAccess(PERMISSIONS.UNIT_DELETE), deleteApartment);
+router.get('/apartments/:id/members', protect, requireApartmentAccess(PERMISSIONS.UNIT_READ), getApartmentMembers);
+router.delete('/apartments/:apartmentId/remover-member/:memberId', protect, requireApartmentAccess(PERMISSIONS.RESIDENT_MANAGE), removeMember);
+router.post('/apartments/:apartmentId/invitations', protect, requireApartmentAccess(PERMISSIONS.RESIDENT_MANAGE), requireOrgInvites, validate(inviteResidentSchema), residentController.inviteResident);
 router.put('/apartments/:apartmentId/exit', protect, exitApartment);
 
 module.exports = router;

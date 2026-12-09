@@ -2,6 +2,7 @@ const Task = require('../../../models/Task');
 const Device = require('../../../models/Device');
 const { ObjectId } = require('mongoose').Types;
 const logger = require('../../../config/logger');
+const accessService = require('../../../services/accessService');
 
 // Terminal tasks are history, not live timers. User-facing list endpoints hide
 // them unless the caller explicitly asks for history with ?includeTerminal=true.
@@ -26,7 +27,6 @@ exports.getTaskById = async (req, res) => {
     }
 
     const { taskId } = req.params;
-    const userId = req.user._id;
 
     if (!ObjectId.isValid(taskId)) {
       return res.status(400).json({ error: 'Invalid Task ID' });
@@ -45,11 +45,9 @@ exports.getTaskById = async (req, res) => {
       return res.status(404).json({ error: 'Associated device not found' });
     }
 
-    const isCreator = task.creator.equals(userId);
-    const isDeviceCreator = device.creator.equals(userId);
-    const isDeviceUser = device.users.includes(userId);
-
-    if (!(isCreator || isDeviceCreator || isDeviceUser)) {
+    const deviceAccess = await accessService.resolveDeviceAccess(req.user, device._id);
+    if (!deviceAccess ||
+      !accessService.hasPermission(deviceAccess, accessService.PERMISSIONS.UNIT_READ)) {
       return res.status(403).json({ error: 'Access denied' });
     }
 
@@ -116,7 +114,6 @@ exports.getTasksByDevice = async (req, res) => {
     }
 
     const { deviceId } = req.params;
-    const userId = req.user._id;
 
     if (!ObjectId.isValid(deviceId)) {
       return res.status(400).json({ error: 'Invalid Device ID' });
@@ -127,9 +124,9 @@ exports.getTasksByDevice = async (req, res) => {
       return res.status(404).json({ error: 'Device not found' });
     }
 
-    const isCreator = device.creator.equals(userId);
-    const isUser = device.users.includes(userId);
-    if (!(isCreator || isUser)) {
+    const deviceAccess = await accessService.resolveDeviceAccess(req.user, device._id);
+    if (!deviceAccess ||
+      !accessService.hasPermission(deviceAccess, accessService.PERMISSIONS.UNIT_READ)) {
       return res.status(403).json({ error: 'Access denied' });
     }
 

@@ -4,6 +4,7 @@ const Device = require('../../../models/Device');
 const getDeviceById = async (req, res) => {
   try {
     const device = await Device.findById(req.params.id)
+      .select('-componentNumber -__v')
       .populate('creator', 'name email role active')
       .populate({
         path: 'room',

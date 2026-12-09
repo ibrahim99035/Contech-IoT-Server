@@ -5,14 +5,18 @@ const SubscriptionLimiter = require('../utils/subscriptionLimiter');
  */
 exports.checkApartmentLimits = async (req, res, next) => {
   try {
-    const result = await SubscriptionLimiter.canCreateApartment(req.user._id);
+    // An organization-backed unit is paid for by the organization's plan, not
+    // by the personal plan of the manager creating it.
+    const organizationId = req.body.organizationId || req.body.organization || null;
+    const result = await SubscriptionLimiter.canCreateApartment(req.user._id, organizationId);
     
     if (!result.canCreate) {
       return res.status(403).json({
         success: false,
         message: result.message,
         current: result.current,
-        limits: result.limits
+        limits: result.limits,
+        billingAccount: result.billingAccount
       });
     }
     

@@ -2,6 +2,7 @@ const logger = require('../../../config/logger');
 // controllers/api/device/removeUserFromDevice.js
 const Device = require('../../../models/Device');
 const mongoose = require('mongoose');
+const accessService = require('../../../services/accessService');
 
 /**
  * Remove a user from a device (for device owners/admins)
@@ -33,11 +34,14 @@ exports.removeUserFromDevice = async (req, res) => {
       });
     }
     
-    // Check if current user is the device creator
-    if (!device.creator._id.equals(req.user._id)) {
+    // Check the central access layer.
+    const access = req.deviceAccess ||
+      await accessService.resolveDeviceAccess(req.user, device._id);
+    if (!access ||
+      !accessService.hasPermission(access, accessService.PERMISSIONS.RESIDENT_MANAGE)) {
       return res.status(403).json({
         success: false,
-        message: 'Permission denied: Only the device creator can remove users',
+        message: 'Permission denied: you cannot remove users from this device',
         data: null
       });
     }

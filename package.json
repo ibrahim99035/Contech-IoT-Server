@@ -62,6 +62,7 @@
     "test:room-secret": "node test/run-room-secret.js",
     "test:mqtt-provisioning": "node test/run-mqtt-provisioning.js",
     "backfill:mqtt-credentials": "node src/scripts/backfillMqttCredentials.js",
+    "backfill:org-memberships": "node src/scripts/backfillOrganizationMemberships.js",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "fix:room-esp-index": "node src/scripts/fixRoomEspIdIndex.js",

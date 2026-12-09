@@ -30,6 +30,7 @@ const getFilteredUsers = async (req, res) => {
     const skip = (parseInt(page) - 1) * parseInt(limit);
 
     const users = await User.find(filter)
+      .select('-password -__v')
       .populate('apartments', 'name')
       .populate('devices', 'name type status')
       .populate('tasks', 'name status')

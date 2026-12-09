@@ -17,6 +17,12 @@ const { updateDeviceOrder } = require('../controllers/control/devices/UpdateDevi
 
 // Middleware for authentication (Ensures user is authenticated)
 const { protect } = require('../middleware/authMiddleware');
+const {
+  requireRoomBodyAccess,
+  requireRoomAccess,
+  requireDeviceAccess
+} = require('../middleware/accessMiddleware');
+const { PERMISSIONS } = require('../services/accessService');
 
 const { checkDeviceLimits } = require('../middleware/checkSubscriptionLimits');
 
@@ -220,19 +226,19 @@ const { checkDeviceLimits } = require('../middleware/checkSubscriptionLimits');
  *       200: { description: Device order updated }
  */
 
-router.post('/devices/create', protect, checkDeviceLimits, createDevice);
-router.put('/devices/:id/update-name', protect, updateDeviceName);
-router.put('/devices/:id/update-component-number', protect, updateComponentNumber);
-router.get('/devices/room/:roomId', protect, getDevicesByRoom);
+router.post('/devices/create', protect, requireRoomBodyAccess(PERMISSIONS.DEVICE_MANAGE), checkDeviceLimits, createDevice);
+router.put('/devices/:id/update-name', protect, requireDeviceAccess(PERMISSIONS.DEVICE_MANAGE), updateDeviceName);
+router.put('/devices/:id/update-component-number', protect, requireDeviceAccess(PERMISSIONS.DEVICE_MANAGE), updateComponentNumber);
+router.get('/devices/room/:roomId', protect, requireRoomAccess(PERMISSIONS.UNIT_READ), getDevicesByRoom);
 router.get('/devices', protect, getDevicesByUser);
-router.delete('/devices/delete/:id', protect, deleteDevice);
-router.get('/devices/get-users/device/:deviceId', protect, getDeviceUsers);
-router.put('/devices/remove-user/device/:deviceId/user/:userId', protect, removeUserFromDevice);
+router.delete('/devices/delete/:id', protect, requireDeviceAccess(PERMISSIONS.DEVICE_MANAGE), deleteDevice);
+router.get('/devices/get-users/device/:deviceId', protect, requireDeviceAccess(PERMISSIONS.UNIT_READ), getDeviceUsers);
+router.put('/devices/remove-user/device/:deviceId/user/:userId', protect, requireDeviceAccess(PERMISSIONS.RESIDENT_MANAGE), removeUserFromDevice);
 router.put('/devices/exist-device/:deviceId', protect, exitDevice);
-router.put('/devices/:deviceId/assign-users', protect, assignUsersToDevice);
-router.put('/devices/:deviceId/toggle-activation', protect, toggleActivation);
-router.get('/devices/room/:roomId/orders', protect, getAvailableOrders);
-router.get('/devices/room/:roomId/orders/:deviceId', protect, getAvailableOrders);
-router.put('/devices/:deviceId/update-order', protect, updateDeviceOrder);
+router.put('/devices/:deviceId/assign-users', protect, requireDeviceAccess(PERMISSIONS.RESIDENT_MANAGE), assignUsersToDevice);
+router.put('/devices/:deviceId/toggle-activation', protect, requireDeviceAccess(PERMISSIONS.DEVICE_MANAGE), toggleActivation);
+router.get('/devices/room/:roomId/orders', protect, requireRoomAccess(PERMISSIONS.DEVICE_MANAGE), getAvailableOrders);
+router.get('/devices/room/:roomId/orders/:deviceId', protect, requireRoomAccess(PERMISSIONS.DEVICE_MANAGE), getAvailableOrders);
+router.put('/devices/:deviceId/update-order', protect, requireDeviceAccess(PERMISSIONS.DEVICE_MANAGE), updateDeviceOrder);
 
 module.exports = router;

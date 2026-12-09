@@ -12,6 +12,7 @@ const Room = require('../../../models/Room');
 const Apartment = require('../../../models/Apartment');
 const Image = require('../../../models/Image');
 const mongoose = require('mongoose');
+const accessService = require('../../../services/accessService');
 
 /**
  * Get all rooms for a specific apartment that the user has access to
@@ -52,13 +53,12 @@ exports.getRoomsByApartment = async (req, res) => {
     const sortOptions = {};
     sortOptions[sortBy] = sortOrder;
 
-    // Check if apartment exists and user has access
-    const apartment = await Apartment.findOne({
-      _id: apartmentId,
-      members: req.user._id
-    }).select('name creator');
-    
-    if (!apartment) {
+    // Check access through the central layer. Organization managers can read
+    // every room in their scope; residents only see rooms they are assigned to.
+    const access = req.apartmentAccess ||
+      await accessService.resolveApartmentAccess(req.user, apartmentId);
+
+    if (!access) {
       return res.status(403).json({
         success: false,
         message: 'Access denied',
@@ -66,11 +66,14 @@ exports.getRoomsByApartment = async (req, res) => {
       });
     }
 
+    const apartment = access.apartment;
+    const canSeeAllRooms = Boolean(access.orgRole) ||
+      ['owner', 'manager', 'viewer'].includes(access.unitRole);
+    const roomFilter = { apartment: apartmentId };
+    if (!canSeeAllRooms) roomFilter.users = req.user._id;
+
     // Get total count for pagination
-    const totalRooms = await Room.countDocuments({
-      apartment: apartmentId,
-      users: req.user._id
-    });
+    const totalRooms = await Room.countDocuments(roomFilter);
 
     // If no rooms exist, return empty array with pagination metadata
     if (totalRooms === 0) {
@@ -95,10 +98,7 @@ exports.getRoomsByApartment = async (req, res) => {
     }
 
     // Fetch rooms with pagination and populated fields
-    const rooms = await Room.find({
-      apartment: apartmentId,
-      users: req.user._id
-    })
+    const rooms = await Room.find(roomFilter)
       .populate('devices', 'name type status lastUpdated')
       .populate('users', '_id name email profileImage')
       .populate('creator', '_id name email')
@@ -150,7 +150,9 @@ exports.getRoomsByApartment = async (req, res) => {
         apartment: {
           id: apartment._id,
           name: apartment.name,
-          isCreator: apartment.creator.toString() === req.user._id.toString()
+          isCreator: apartment.creator.toString() === req.user._id.toString(),
+          accessRole: access.roleName,
+          organization: apartment.organization || null
         }
       },
       pagination: {

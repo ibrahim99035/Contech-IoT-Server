@@ -1,5 +1,7 @@
 const logger = require('../../../config/logger');
 const Apartment = require('../../../models/Apartment');
+const ApartmentMembership = require('../../../models/ApartmentMembership');
+const User = require('../../../models/User');
 const Room = require('../../../models/Room');
 const Device = require('../../../models/Device');
 const mongoose = require('mongoose');
@@ -74,6 +76,12 @@ exports.exitApartment = async (req, res) => {
     
     // Save the updated apartment
     await apartment.save();
+
+    await ApartmentMembership.updateOne(
+      { apartment: apartment._id, user: userId },
+      { $set: { status: 'moved_out', movedOutAt: new Date() } }
+    );
+    await User.updateOne({ _id: userId }, { $pull: { apartments: apartment._id } });
     
     // Return success response
     return res.status(200).json({

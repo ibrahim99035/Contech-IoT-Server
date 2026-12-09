@@ -8,6 +8,7 @@ const getRoomById = async (req, res) => {
       .populate('apartment', 'name creator members')
       .populate({
         path: 'devices',
+        select: '-componentNumber -__v',
         populate: {
           path: 'creator',
           select: 'name email'

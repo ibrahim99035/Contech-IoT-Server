@@ -1,4 +1,5 @@
 const Device = require('../../../models/Device');
+const accessService = require('../../../services/accessService');
 const logger = require('../../../config/logger');
 
 /**
@@ -30,16 +31,17 @@ exports.toggleActivation = async (req, res) => {
       });
     }
 
-    // Access control: Only the creator of the device can toggle activation.
-    if (!device.creator.equals(requestingUserId)) {
+    // Access control through the central layer.
+    const access = req.deviceAccess ||
+      await accessService.resolveDeviceAccess(req.user, device._id);
+    if (!access || !accessService.hasPermission(access, accessService.PERMISSIONS.DEVICE_MANAGE)) {
       logger.warn('Activation: unauthorized attempt', {
         deviceId,
-        requestingUserId: String(requestingUserId),
-        creatorId: String(device.creator)
+        requestingUserId: String(requestingUserId)
       });
       return res.status(403).json({
         success: false,
-        message: 'Unauthorized: Only the device creator can change the activation status.'
+        message: 'Unauthorized: you cannot change this device activation status.'
       });
     }
 

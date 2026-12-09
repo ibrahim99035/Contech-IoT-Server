@@ -4,6 +4,7 @@ const Device = require('../../../models/Device');
 const getAllDevices = async (req, res) => {
   try {
     const devices = await Device.find({})
+      .select('-componentNumber -__v')
       .populate('creator', 'name email role')
       .populate('room', 'name type apartment')
       .populate('users', 'name email role')

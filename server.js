@@ -41,6 +41,8 @@ const deviceRoutes = require('./src/routes/deviceRoutes');
 const taskRoutes = require('./src/routes/taskRoutes');
 const googleAssistantRoutes = require('./src/routes/googleAssistantRoutes');
 const subscriptionRoutes = require('./src/routes/subscriptionRoutes');
+const organizationRoutes = require('./src/routes/organizationRoutes');
+const invitationRoutes = require('./src/routes/invitationRoutes');
 
 // Admin Routes
 const apartmentAdminRoutes = require('./src/adminRoutes/apartmentAdminRoutes');
@@ -158,6 +160,8 @@ async function startServer() {
     app.use('/api/images', imageRoutes); // to be removed later
     app.use('/api/google-assistant', googleAssistantRoutes);
     app.use('/api/subscription', subscriptionRoutes);
+    app.use('/api/organizations', organizationRoutes);
+    app.use('/api/invitations', invitationRoutes);
 
     // ─── Admin Routes ───────────────────────────────────────────────────
     // Mounted BEFORE AdminJS on purpose: these specific /admin/dashboard/* paths

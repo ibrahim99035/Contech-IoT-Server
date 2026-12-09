@@ -3,6 +3,7 @@ const Task = require('../../../models/Task');
 const Device = require('../../../models/Device');
 const { deleteTaskRecord } = require('../../../services/taskService');
 const mongoose = require('mongoose');
+const accessService = require('../../../services/accessService');
 
 /**
  * @desc    Delete a task
@@ -36,16 +37,16 @@ exports.deleteTask = async (req, res) => {
             return res.status(404).json({ error: 'Associated device not found' });
         }
 
-        // 🔒 Authorization: Use proper ObjectId comparison methods
-        const isTaskCreator = task.creator.equals ? 
-            task.creator.equals(userId) : 
+        // A manager with device:manage can delete any task on the device. The
+        // original creator can always delete their own task.
+        const deviceAccess = await accessService.resolveDeviceAccess(req.user, device._id);
+        const canManageDevice = deviceAccess &&
+            accessService.hasPermission(deviceAccess, accessService.PERMISSIONS.DEVICE_MANAGE);
+        const isTaskCreator = task.creator.equals ?
+            task.creator.equals(userId) :
             String(task.creator) === String(userId);
-            
-        const isDeviceCreator = device.creator.equals ? 
-            device.creator.equals(userId) : 
-            String(device.creator) === String(userId);
 
-        if (!isTaskCreator && !isDeviceCreator) {
+        if (!canManageDevice && !isTaskCreator) {
             return res.status(403).json({ error: 'Unauthorized: You cannot delete this task' });
         }
 

@@ -2,6 +2,7 @@ const mqttBroker = require('../../mqtt/mqtt-broker');
 const { normalizeState } = require('../utils/stateUtils');
 const Device = require('../../models/Device');
 const Room = require('../../models/Room');
+const accessService = require('../../services/accessService');
 const logger = require('../../config/logger');
 
 /**
@@ -23,8 +24,10 @@ function registerHandlers(io, socket) {
         return socket.emit('error', { message: 'Device not found' });
       }
       
-      // Access check
-      if (!device.users.includes(socket.user._id) && !device.creator.equals(socket.user._id)) {
+      // Access check through the central authorization layer.
+      const access = await accessService.resolveDeviceAccess(socket.user, device._id);
+      if (!access ||
+        !accessService.hasPermission(access, accessService.PERMISSIONS.DEVICE_CONTROL)) {
         return socket.emit('error', { message: 'Access denied to the device' });
       }
       
@@ -67,10 +70,16 @@ function registerHandlers(io, socket) {
         return socket.emit('error', { message: 'Room not found' });
       }
       
-      // Check user access
-      if (!room.users.includes(socket.user._id) && !room.creator.equals(socket.user._id)) {
+      // Check user access through the central authorization layer.
+      const roomAccess = await accessService.resolveRoomAccess(socket.user, room._id);
+      if (!roomAccess ||
+        !accessService.hasPermission(roomAccess, accessService.PERMISSIONS.DEVICE_CONTROL)) {
         return socket.emit('error', { message: 'Access denied to this room' });
       }
+      const canControlAll = accessService.hasPermission(
+        roomAccess,
+        accessService.PERMISSIONS.DEVICE_CONTROL_ALL
+      );
       
       // Validate updates
       const validUpdates = [];
@@ -85,9 +94,13 @@ function registerHandlers(io, socket) {
         
         if (!device) continue;
         
-        // Check user access to the device
-        if (!device.users.includes(socket.user._id) && !device.creator.equals(socket.user._id)) {
-          continue;
+        // Check user access to the device.
+        if (!canControlAll) {
+          const deviceAccess = await accessService.resolveDeviceAccess(socket.user, device._id);
+          if (!deviceAccess ||
+            !accessService.hasPermission(deviceAccess, accessService.PERMISSIONS.DEVICE_CONTROL)) {
+            continue;
+          }
         }
         
         validUpdates.push({

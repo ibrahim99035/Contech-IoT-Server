@@ -10,6 +10,7 @@
 const mongoose = require('mongoose');
 const Room = require('../../../models/Room');
 const logger = require('../../../config/logger');
+const accessService = require('../../../services/accessService');
 const { generateRoomSecret, isRoomSecretGenerationEnabled } = require('../../../utils/roomSecret');
 const {
   isMqttProvisioningEnabled,
@@ -91,10 +92,11 @@ exports.rotateCredentials = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Room not found' });
     }
 
-    if (room.creator.toString() !== req.user._id.toString()) {
+    const access = req.roomAccess || await accessService.resolveRoomAccess(req.user, room._id);
+    if (!access || !accessService.hasPermission(access, accessService.PERMISSIONS.CREDENTIAL_ROTATE)) {
       return res.status(403).json({
         success: false,
-        message: 'Permission denied: Only the room creator can rotate credentials.'
+        message: 'Permission denied: you cannot rotate credentials for this room.'
       });
     }
 

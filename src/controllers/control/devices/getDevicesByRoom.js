@@ -7,6 +7,7 @@ const logger = require('../../../config/logger');
 const Device = require('../../../models/Device');
 const Room = require('../../../models/Room');
 const mongoose = require('mongoose');
+const accessService = require('../../../services/accessService');
 
 /**
  * Retrieves devices belonging to a specific room that the user has access to
@@ -61,27 +62,32 @@ exports.getDevicesByRoom = async (req, res) => {
       });
     }
 
-    // Check if user has access to the room
-    const isCreator = room.creator._id.toString() === req.user._id.toString();
-    const isMember = room.users.some(userId => userId.toString() === req.user._id.toString());
-    
-    if (!isCreator && !isMember) {
+    // Check access through the central layer.
+    const access = req.roomAccess || await accessService.resolveRoomAccess(req.user, room._id);
+    if (!access) {
       return res.status(403).json({
         success: false,
-        message: 'Access denied: you must be the room creator or member to view devices',
+        message: 'Access denied: you cannot view devices in this room',
         code: 'ACCESS_DENIED'
       });
     }
 
-    // Fetch only devices where the current user is in the users array
-    // or is the creator of the device
-    const devices = await Device.find({
-      room: roomId,
-      $or: [
-        { users: req.user._id },         // User is in the users array
-        { creator: req.user._id }        // User is the creator
-      ]
-    })
+    // Managers see every device in the room. Residents only see devices they
+    // are explicitly assigned to.
+    const canSeeAll = accessService.hasPermission(
+      access,
+      accessService.PERMISSIONS.DEVICE_CONTROL_ALL
+    ) || Boolean(access.orgRole) ||
+      ['owner', 'manager', 'viewer'].includes(access.unitRole);
+    const deviceFilter = { room: roomId };
+    if (!canSeeAll) {
+      deviceFilter.$or = [
+        { users: req.user._id },
+        { creator: req.user._id }
+      ];
+    }
+
+    const devices = await Device.find(deviceFilter)
       .populate('creator', 'name email')
       .populate('users', 'name email')
       .lean();
@@ -101,7 +107,8 @@ exports.getDevicesByRoom = async (req, res) => {
         room: {
           _id: room._id,
           name: room.name,
-          creator: room.creator
+          creator: room.creator,
+          accessRole: access.roleName
         },
         devices: devices.map(device => ({
           _id: device._id,

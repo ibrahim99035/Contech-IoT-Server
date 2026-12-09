@@ -12,6 +12,7 @@ const Room = require('../../../models/Room');
 const mongoose = require('mongoose');
 const Joi = require('joi');
 const { isRoomSecretGenerationEnabled } = require('../../../utils/roomSecret');
+const accessService = require('../../../services/accessService');
 
 // Validation schema for updating room password
 const updatePasswordSchema = Joi.object({
@@ -61,9 +62,10 @@ exports.updateRoomPassword = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Room not found' });
     }
 
-    // Check if the authenticated user is the creator of the room
-    if (room.creator.toString() !== req.user._id.toString()) {
-      return res.status(403).json({ success: false, message: 'Permission denied: Only the room creator can update the password.' });
+    // Check if the authenticated user can rotate this room's credentials.
+    const access = req.roomAccess || await accessService.resolveRoomAccess(req.user, room._id);
+    if (!access || !accessService.hasPermission(access, accessService.PERMISSIONS.CREDENTIAL_ROTATE)) {
+      return res.status(403).json({ success: false, message: 'Permission denied: you cannot update this room password.' });
     }
 
     // This is the legacy app's endpoint. Keep it compatible by updating the

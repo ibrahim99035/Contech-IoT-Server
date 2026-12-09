@@ -3,6 +3,7 @@ const Device = require('../../../models/Device');
 const Joi = require('joi');
 const { ObjectId } = require('mongoose').Types;
 const logger = require('../../../config/logger');
+const accessService = require('../../../services/accessService');
 
 exports.updateTaskDetails = async (req, res) => {
     try {
@@ -29,8 +30,12 @@ exports.updateTaskDetails = async (req, res) => {
         if (!task) return res.status(404).json({ error: 'Task not found' });
 
         const device = await Device.findById(task.device);
-        const isAuthorized = task.creator.equals(userId) || device.creator.equals(userId) || device.users.includes(userId);
-        if (!isAuthorized) return res.status(403).json({ error: 'Access denied' });
+        if (!device) return res.status(404).json({ error: 'Associated device not found' });
+        const deviceAccess = await accessService.resolveDeviceAccess(req.user, device._id);
+        if (!deviceAccess ||
+            !accessService.hasPermission(deviceAccess, accessService.PERMISSIONS.DEVICE_CONTROL)) {
+            return res.status(403).json({ error: 'Access denied' });
+        }
 
         // Update Task
         const updatedTask = await Task.findByIdAndUpdate(taskId, { $set: value }, { new: true });
@@ -74,8 +79,12 @@ exports.updateTaskSchedule = async (req, res) => {
         if (!task) return res.status(404).json({ error: 'Task not found' });
 
         const device = await Device.findById(task.device);
-        const isAuthorized = task.creator.equals(userId) || device.creator.equals(userId) || device.users.includes(userId);
-        if (!isAuthorized) return res.status(403).json({ error: 'Access denied' });
+        if (!device) return res.status(404).json({ error: 'Associated device not found' });
+        const deviceAccess = await accessService.resolveDeviceAccess(req.user, device._id);
+        if (!deviceAccess ||
+            !accessService.hasPermission(deviceAccess, accessService.PERMISSIONS.DEVICE_CONTROL)) {
+            return res.status(403).json({ error: 'Access denied' });
+        }
 
         // Update Task Schedule
         task.schedule = value.schedule;
@@ -114,8 +123,12 @@ exports.updateTaskStatus = async (req, res) => {
         if (!task) return res.status(404).json({ error: 'Task not found' });
 
         const device = await Device.findById(task.device);
-        const isAuthorized = task.creator.equals(userId) || device.creator.equals(userId) || device.users.includes(userId);
-        if (!isAuthorized) return res.status(403).json({ error: 'Access denied' });
+        if (!device) return res.status(404).json({ error: 'Associated device not found' });
+        const deviceAccess = await accessService.resolveDeviceAccess(req.user, device._id);
+        if (!deviceAccess ||
+            !accessService.hasPermission(deviceAccess, accessService.PERMISSIONS.DEVICE_CONTROL)) {
+            return res.status(403).json({ error: 'Access denied' });
+        }
 
         // Update Status
         task.status = status;
@@ -150,8 +163,12 @@ exports.addNotificationRecipient = async (req, res) => {
         if (!task) return res.status(404).json({ error: 'Task not found' });
 
         const device = await Device.findById(task.device);
-        const isAuthorized = task.creator.equals(userId) || device.creator.equals(userId) || device.users.includes(userId);
-        if (!isAuthorized) return res.status(403).json({ error: 'Access denied' });
+        if (!device) return res.status(404).json({ error: 'Associated device not found' });
+        const deviceAccess = await accessService.resolveDeviceAccess(req.user, device._id);
+        if (!deviceAccess ||
+            !accessService.hasPermission(deviceAccess, accessService.PERMISSIONS.DEVICE_CONTROL)) {
+            return res.status(403).json({ error: 'Access denied' });
+        }
 
         // Add recipient
         if (!task.notifications.recipients.includes(recipientId)) {

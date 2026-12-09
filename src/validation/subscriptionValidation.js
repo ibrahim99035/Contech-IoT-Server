@@ -12,7 +12,10 @@ const planSchema = Joi.object({
   billingCycle: Joi.string().valid('monthly', 'yearly').required(),
   features: Joi.array().items(Joi.string()).default([]),
   trialPeriod: Joi.number().min(0).default(0),
-  status: Joi.string().valid('active', 'inactive').default('active')
+  status: Joi.string().valid('active', 'inactive').default('active'),
+  // Hidden enterprise/custom plans are assigned by an admin but are not shown
+  // on the public landing page.
+  isPublic: Joi.boolean().default(true)
 });
 
 const planUpdateSchema = planSchema.fork(
@@ -35,11 +38,15 @@ const paymentSchema = Joi.object({
 const subscribeSchema = Joi.object({
   subscriptionPlanId: Joi.string().pattern(/^[0-9a-fA-F]{24}$/).required(),
   autoRenew: Joi.boolean().default(true),
-  couponCode: Joi.string().allow('', null)
+  couponCode: Joi.string().allow('', null),
+  // When present, the subscription is billed to the organization instead of
+  // the user's personal account.
+  organizationId: Joi.string().pattern(/^[0-9a-fA-F]{24}$/).allow(null)
 });
 
 const cancelSubscriptionSchema = Joi.object({
-  cancellationReason: Joi.string().allow('', null)
+  cancellationReason: Joi.string().allow('', null),
+  organizationId: Joi.string().pattern(/^[0-9a-fA-F]{24}$/).allow(null)
 });
 
 const featureSchema = Joi.object({

@@ -2,6 +2,7 @@ const jwt = require('jsonwebtoken');
 const User = require('../../models/User');
 const roomUserHandlers = require('../handlers/roomUserHandlers');
 const { joinUserRooms, emitRoomEspStatuses } = require('../utils/roomUtils');
+const accessService = require('../../services/accessService');
 const logger = require('../../config/logger');
 
 module.exports = (io) => {
@@ -59,14 +60,14 @@ module.exports = (io) => {
         }
 
         const Room = require('../../models/Room');
-        const { checkRoomAccess } = require('../utils/roomUtils');
 
         const room = await Room.findById(data.roomId);
         if (!room) {
           return socket.emit('error', { message: 'Room not found' });
         }
 
-        if (!checkRoomAccess(room, socket.user._id)) {
+        const access = await accessService.resolveRoomAccess(socket.user, room._id);
+        if (!access) {
           return socket.emit('error', { message: 'Access denied to this room' });
         }
 

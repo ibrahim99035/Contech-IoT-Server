@@ -4,6 +4,7 @@
  */
 
 const Device = require('../../../models/Device');
+const accessService = require('../../../services/accessService');
 
 /**
  * Updates the order of a specific device
@@ -99,16 +100,16 @@ exports.updateDeviceOrder = async (req, res) => {
       });
     }
 
-    // Verify user has permission (device creator or room creator)
-    const isRoomCreator = device.room.creator.toString() === req.user._id.toString();
-    const isDeviceCreator = device.creator.toString() === req.user._id.toString();
+    // Verify user has permission through the access layer.
+    const access = req.deviceAccess ||
+      await accessService.resolveDeviceAccess(req.user, device._id);
 
-    if (!isRoomCreator && !isDeviceCreator) {
+    if (!access || !accessService.hasPermission(access, accessService.PERMISSIONS.DEVICE_MANAGE)) {
       await session.abortTransaction();
       session.endSession();
       return res.status(403).json({
         success: false,
-        message: 'Permission denied: only room creator or device creator can update device order',
+        message: 'Permission denied: you cannot update this device order',
         code: 'PERMISSION_DENIED'
       });
     }

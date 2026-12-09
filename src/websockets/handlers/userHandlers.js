@@ -2,6 +2,7 @@ const Device = require('../../models/Device');
 const { normalizeState } = require('../utils/stateUtils');
 const mqttBroker = require('../../mqtt/mqtt-broker');
 const mqttHandlers = require('./mqttHandlers');
+const accessService = require('../../services/accessService');
 const logger = require('../../config/logger');
 
 function registerHandlers(io, socket) {
@@ -18,7 +19,9 @@ function registerHandlers(io, socket) {
         return socket.emit('error', { message: 'Device not found' });
       }
       
-      if (!device.users.includes(socket.user._id) && !device.creator.equals(socket.user._id)) {
+      const access = await accessService.resolveDeviceAccess(socket.user, device._id);
+      if (!access ||
+        !accessService.hasPermission(access, accessService.PERMISSIONS.DEVICE_CONTROL)) {
         return socket.emit('error', { message: 'Access denied to the device' });
       }
       
@@ -89,7 +92,9 @@ function registerHandlers(io, socket) {
         return socket.emit('error', { message: 'Device not found' });
       }
       
-      if (!device.users.includes(socket.user._id) && !device.creator.equals(socket.user._id)) {
+      const access = await accessService.resolveDeviceAccess(socket.user, device._id);
+      if (!access ||
+        !accessService.hasPermission(access, accessService.PERMISSIONS.UNIT_READ)) {
         return socket.emit('error', { message: 'Access denied to device' });
       }
       

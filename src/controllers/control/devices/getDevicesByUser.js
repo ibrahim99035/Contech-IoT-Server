@@ -5,6 +5,10 @@ const logger = require('../../../config/logger');
  */
 
 const Device = require('../../../models/Device');
+const Apartment = require('../../../models/Apartment');
+const ApartmentMembership = require('../../../models/ApartmentMembership');
+const OrganizationMember = require('../../../models/OrganizationMember');
+const Room = require('../../../models/Room');
 const mongoose = require('mongoose');
 
 /**
@@ -39,8 +43,40 @@ exports.getDevicesByUser = async (req, res) => {
       });
     }
 
-    // Fetch devices where the user has access (is listed in `users` array)
-    const devices = await Device.find({ users: userId })
+    // Personal devices use the access array. Organization staff and unit
+    // managers can see all devices in units they manage.
+    const deviceOr = [{ users: userId }, { creator: userId }];
+
+    const orgMemberships = await OrganizationMember.find({
+      user: userId,
+      status: 'active'
+    }).select('organization');
+    if (orgMemberships.length > 0) {
+      const orgIds = orgMemberships.map(membership => membership.organization);
+      const apartments = await Apartment.find({ organization: { $in: orgIds } }).select('_id');
+      const rooms = await Room.find({
+        apartment: { $in: apartments.map(apartment => apartment._id) }
+      }).select('_id');
+      if (rooms.length > 0) {
+        deviceOr.push({ room: { $in: rooms.map(room => room._id) } });
+      }
+    }
+
+    const managedMemberships = await ApartmentMembership.find({
+      user: userId,
+      status: 'active',
+      role: { $in: ['owner', 'manager', 'viewer'] }
+    }).select('apartment');
+    if (managedMemberships.length > 0) {
+      const rooms = await Room.find({
+        apartment: { $in: managedMemberships.map(membership => membership.apartment) }
+      }).select('_id');
+      if (rooms.length > 0) {
+        deviceOr.push({ room: { $in: rooms.map(room => room._id) } });
+      }
+    }
+
+    const devices = await Device.find({ $or: deviceOr })
       .populate('room', 'name apartment') // Optionally: .populate({ path: 'room', populate: { path: 'apartment', select: 'name' } })
       .populate('creator', 'name email')
       .populate('users', 'name email')

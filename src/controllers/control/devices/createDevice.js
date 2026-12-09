@@ -4,6 +4,7 @@ const Room = require('../../../models/Room');
 const User = require('../../../models/User');
 const { deviceSchema } = require('../../../validation/deviceValidation');
 const { checkDeviceLimits } = require('../../../middleware/checkSubscriptionLimits');
+const accessService = require('../../../services/accessService');
 
 exports.createDevice = async (req, res) => {
   let session = null;
@@ -42,15 +43,16 @@ exports.createDevice = async (req, res) => {
       });
     }
 
-    // Verify permissions
-    if (room.creator.toString() !== req.user._id.toString()) {
+    // Verify permissions through the central access layer.
+    const access = req.roomAccess || await accessService.resolveRoomAccess(req.user, room._id);
+    if (!access || !accessService.hasPermission(access, accessService.PERMISSIONS.DEVICE_MANAGE)) {
       if (useTransaction && session) {
         await session.abortTransaction();
         session.endSession();
       }
       return res.status(403).json({
         success: false,
-        message: 'Permission denied: only the room creator can add devices'
+        message: 'Permission denied: you cannot add devices to this room'
       });
     }
 

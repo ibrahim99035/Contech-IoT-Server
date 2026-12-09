@@ -2,6 +2,7 @@ const logger = require('../../../config/logger');
 // controllers/api/device/getDeviceUsers.js
 const Device = require('../../../models/Device');
 const mongoose = require('mongoose');
+const accessService = require('../../../services/accessService');
 
 /**
  * Get all users assigned to a specific device
@@ -35,14 +36,10 @@ exports.getDeviceUsers = async (req, res) => {
       });
     }
     
-    // Check if current user has access to this device
-    const currentUserId = req.user._id;
-    const isCreator = device.creator._id.equals(currentUserId);
-    const hasAccess = device.users.some(user => 
-      user._id && user._id.equals(currentUserId)
-    );
-    
-    if (!isCreator && !hasAccess) {
+    // Check access through the central layer.
+    const access = req.deviceAccess ||
+      await accessService.resolveDeviceAccess(req.user, device._id);
+    if (!access) {
       return res.status(403).json({
         success: false,
         message: 'Permission denied: You do not have access to this device',

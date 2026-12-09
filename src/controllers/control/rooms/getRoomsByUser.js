@@ -9,6 +9,9 @@ const logger = require('../../../config/logger');
  */
 
 const Room = require('../../../models/Room');
+const Apartment = require('../../../models/Apartment');
+const ApartmentMembership = require('../../../models/ApartmentMembership');
+const OrganizationMember = require('../../../models/OrganizationMember');
 const mongoose = require('mongoose');
 
 /**
@@ -41,8 +44,44 @@ exports.getRoomsByUser = async (req, res) => {
     // Check if we should include users in the response
     const includeUsers = req.query.includeUsers === 'true';
     
-    // Build base query
-    const query = { users: req.user._id };
+    // Build the set of apartments whose rooms this user can read. Personal
+    // rooms stay array-based; organization staff can see every room in their
+    // portfolio; unit managers can see every room in their unit.
+    const orgMemberships = await OrganizationMember.find({
+      user: req.user._id,
+      status: 'active'
+    }).select('organization');
+    const orgIds = orgMemberships.map(membership => membership.organization);
+
+    const managedMemberships = await ApartmentMembership.find({
+      user: req.user._id,
+      status: 'active',
+      role: { $in: ['owner', 'manager', 'viewer'] }
+    }).select('apartment');
+
+    // Do not widen a plain resident's access to every room in the unit; they
+    // are covered by the room.users branch below. Only owners/managers and
+    // portfolio staff get unit-wide room visibility.
+    const apartmentOr = [{ creator: req.user._id }];
+    if (orgIds.length > 0) {
+      const orgApartments = await Apartment.find({
+        organization: { $in: orgIds }
+      }).select('_id');
+      if (orgApartments.length > 0) {
+        apartmentOr.push({ _id: { $in: orgApartments.map(apartment => apartment._id) } });
+      }
+    }
+    if (managedMemberships.length > 0) {
+      apartmentOr.push({ _id: { $in: managedMemberships.map(membership => membership.apartment) } });
+    }
+
+    const query = {
+      $or: [
+        { users: req.user._id },
+        { creator: req.user._id },
+        { apartment: { $in: (await Apartment.find({ $or: apartmentOr }).select('_id')).map(a => a._id) } }
+      ]
+    };
     
     // Add optional filters if provided
     if (req.query.apartmentId && mongoose.Types.ObjectId.isValid(req.query.apartmentId)) {

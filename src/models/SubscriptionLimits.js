@@ -5,7 +5,7 @@ const subscriptionLimitsSchema = new mongoose.Schema({
     type: String, 
     required: true, 
     unique: true, 
-    enum: ['free', 'gold', 'platinum'],
+    enum: ['free', 'gold', 'platinum', 'enterprise'],
     lowercase: true
   },
   limits: {

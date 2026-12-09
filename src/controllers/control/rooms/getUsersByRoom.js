@@ -11,6 +11,7 @@ const logger = require('../../../config/logger');
 const Room = require('../../../models/Room');
 const User = require('../../../models/User');
 const mongoose = require('mongoose');
+const accessService = require('../../../services/accessService');
 const { ObjectId } = mongoose.Types;
 
 /**
@@ -53,17 +54,21 @@ exports.getUsersByRoom = async (req, res) => {
     const sortOptions = {};
     sortOptions[sortBy] = sortOrder;
 
-    // Check if room exists and user has access
-    const room = await Room.findOne({
-      _id: roomId,
-      users: req.user._id
-    }).select('name creator apartment');
-    
+    // Check if room exists and user has access through the central layer.
+    const room = await Room.findById(roomId).select('name creator apartment users');
     if (!room) {
+      return res.status(404).json({
+        success: false,
+        message: 'Room not found'
+      });
+    }
+
+    const access = req.roomAccess || await accessService.resolveRoomAccess(req.user, room._id);
+    if (!access) {
       return res.status(403).json({
         success: false,
         message: 'Access denied',
-        error: 'You are not a member of this room or it does not exist'
+        error: 'You do not have access to this room'
       });
     }
 
@@ -138,6 +143,7 @@ exports.getUsersByRoom = async (req, res) => {
             id: room._id,
             name: room.name,
             isCreator: room.creator.toString() === req.user._id.toString(),
+            accessRole: access.roleName,
             apartmentId: room.apartment
           }
         },

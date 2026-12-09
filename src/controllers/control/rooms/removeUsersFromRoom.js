@@ -2,6 +2,7 @@ const Room = require('../../../models/Room');
 const Device = require('../../../models/Device');
 const mongoose = require('mongoose');
 const logger = require('../../../config/logger');
+const accessService = require('../../../services/accessService');
 
 /**
  * Remove users from a room (creator only)
@@ -100,12 +101,12 @@ exports.removeUsersFromRoom = async (req, res) => {
       });
     }
     
-    // Check permission - only creator can remove users
-    if (room.creator.toString() !== req.user._id.toString()) {
-      
+    // Check permission through the central access layer.
+    const access = req.roomAccess || await accessService.resolveRoomAccess(req.user, room._id);
+    if (!access || !accessService.hasPermission(access, accessService.PERMISSIONS.RESIDENT_MANAGE)) {
       return res.status(403).json({
         success: false,
-        message: 'Permission denied: Only the creator can remove users from this room',
+        message: 'Permission denied: you cannot remove users from this room',
         data: null
       });
     }

@@ -272,6 +272,11 @@ const getApartmentById = async (req, res) => {
         delete room.roomPassword;
         delete room.roomSecretHash;
         delete room.mqttProvisioningError;
+        if (Array.isArray(room.devices)) {
+          for (const device of room.devices) {
+            delete device.componentNumber;
+          }
+        }
       }
     }
 

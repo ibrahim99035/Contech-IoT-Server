@@ -1,5 +1,6 @@
 const Room = require('../../../models/Room');
 const mongoose = require('mongoose');
+const accessService = require('../../../services/accessService');
 
 exports.updateRoomName = async (req, res) => {
   try {
@@ -15,8 +16,9 @@ exports.updateRoomName = async (req, res) => {
       return res.status(404).json({ message: 'Room not found' });
     }
 
-    if (room.creator.toString() !== req.user._id.toString()) {
-      return res.status(403).json({ message: 'Only the creator can update the room name' });
+    const access = req.roomAccess || await accessService.resolveRoomAccess(req.user, room._id);
+    if (!access || !accessService.hasPermission(access, accessService.PERMISSIONS.ROOM_MANAGE)) {
+      return res.status(403).json({ message: 'You do not have permission to update this room' });
     }
 
     room.name = name;

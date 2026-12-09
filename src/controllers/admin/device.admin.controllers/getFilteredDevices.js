@@ -39,6 +39,7 @@ const getFilteredDevices = async (req, res) => {
     const skip = (parseInt(page) - 1) * parseInt(limit);
 
     const devices = await Device.find(filter)
+      .select('-componentNumber -__v')
       .populate('creator', 'name email role')
       .populate('room', 'name type')
       .populate('users', 'name email')

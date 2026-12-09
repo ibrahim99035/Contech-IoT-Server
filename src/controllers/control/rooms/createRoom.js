@@ -5,6 +5,7 @@ const mongoose = require('mongoose');
 const { roomSchema } = require('../../../validation/roomValidation');
 const { checkRoomLimits } = require('../../../middleware/checkSubscriptionLimits');
 const { generateRoomSecret, isRoomSecretGenerationEnabled } = require('../../../utils/roomSecret');
+const accessService = require('../../../services/accessService');
 const logger = require('../../../config/logger');
 const {
   isMqttProvisioningEnabled,
@@ -48,14 +49,16 @@ exports.createRoom = async (req, res) => {
       });
     }
 
-    if (apartment.creator.toString() !== req.user._id.toString()) {
+    const access = req.apartmentAccess ||
+      await accessService.resolveApartmentAccess(req.user, apartment._id);
+    if (!access || !accessService.hasPermission(access, accessService.PERMISSIONS.ROOM_MANAGE)) {
       if (useTransaction && session) {
         await session.abortTransaction();
         session.endSession();
       }
       return res.status(403).json({ 
         success: false, 
-        message: 'Only the creator of the apartment can create rooms' 
+        message: 'You do not have permission to create rooms in this apartment' 
       });
     }
 

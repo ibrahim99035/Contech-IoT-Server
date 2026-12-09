@@ -5,6 +5,7 @@ const { checkTaskLimits } = require('../../../middleware/checkSubscriptionLimits
 const taskScheduler = require('../../../schedualr');
 const moment = require('moment-timezone');
 const logger = require('../../../config/logger');
+const accessService = require('../../../services/accessService');
 
 exports.createTask = async (req, res) => {
     try {
@@ -38,7 +39,9 @@ exports.createTask = async (req, res) => {
             });
         }
 
-        if (String(foundDevice.creator) !== String(userId) && !foundDevice.users.includes(userId)) {
+        const deviceAccess = await accessService.resolveDeviceAccess(req.user, foundDevice._id);
+        if (!deviceAccess ||
+            !accessService.hasPermission(deviceAccess, accessService.PERMISSIONS.DEVICE_CONTROL)) {
             return res.status(403).json({ 
                 success: false,
                 error: 'You do not have permission to assign tasks to this device' 

@@ -30,6 +30,8 @@ const taskRoutes = require('../../src/routes/taskRoutes');
 const imageRoutes = require('../../src/adminRoutes/imageRoutes');
 const googleAssistantRoutes = require('../../src/routes/googleAssistantRoutes');
 const subscriptionRoutes = require('../../src/routes/subscriptionRoutes');
+const organizationRoutes = require('../../src/routes/organizationRoutes');
+const invitationRoutes = require('../../src/routes/invitationRoutes');
 
 const apartmentAdminRoutes = require('../../src/adminRoutes/apartmentAdminRoutes');
 const userAdminRoutes = require('../../src/adminRoutes/userAdminRoutes');
@@ -121,6 +123,8 @@ async function startServer({ httpPort = process.env.PORT || 5090, mongoUri = pro
   app.use('/api/images', imageRoutes);
   app.use('/api/google-assistant', googleAssistantRoutes);
   app.use('/api/subscription', subscriptionRoutes);
+  app.use('/api/organizations', organizationRoutes);
+  app.use('/api/invitations', invitationRoutes);
 
   // Admin dashboard routes
   app.use('/admin/dashboard/apartments', apartmentAdminRoutes);
