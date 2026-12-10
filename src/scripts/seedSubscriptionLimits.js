@@ -33,7 +33,8 @@ const defaultPlans = [
     billingCycle: 'monthly',
     features: ['Premium Support', 'Advanced Analytics', 'Multi-user Access'],
     trialPeriod: 14,
-    status: 'active'
+    status: 'active',
+    badge: 'most_popular'
   },
   {
     name: 'platinum',
@@ -106,12 +107,21 @@ async function seedSubscriptionPlans() {
   
   for (const plan of defaultPlans) {
     const existingPlan = await SubscriptionPlan.findOne({ name: plan.name });
-    
+
     if (existingPlan) {
-      logger.info(`Plan "${plan.name}" already exists, skipping`);
+      // Keep the badge in sync for plans that were seeded before the field
+      // existed. Everything else is left untouched so an admin can edit copy,
+      // pricing, or visibility without the seeder reverting it.
+      if (plan.badge && existingPlan.badge !== plan.badge) {
+        existingPlan.badge = plan.badge;
+        await existingPlan.save();
+        logger.info(`Updated subscription plan badge: ${plan.name} -> ${plan.badge}`);
+      } else {
+        logger.info(`Plan "${plan.name}" already exists, skipping`);
+      }
       continue;
     }
-    
+
     const createdPlan = await SubscriptionPlan.create(plan);
     logger.info(`Created subscription plan: ${createdPlan.name} - ${createdPlan.price}`);
   }

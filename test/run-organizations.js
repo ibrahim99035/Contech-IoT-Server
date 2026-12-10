@@ -136,7 +136,7 @@ async function main() {
     const plans = plansResponse.body?.data?.plans || plansResponse.body?.data || [];
     const gold = plans.find(plan => String(plan.name).toLowerCase() === 'gold');
     assert('subscription/plans exposes numeric limits', Boolean(gold?.limits?.apartments), JSON.stringify(gold?.limits || {}));
-    assert('subscription/plans marks Gold popular metadata', Array.isArray(plans), `${plans.length} plans`);
+    assert('subscription/plans marks Gold popular metadata', gold?.badge === 'most_popular', String(gold?.badge));
 
     await check('organization/billing subscribe gold', 'POST', '/api/subscription/',
       { subscriptionPlanId: String(gold._id), organizationId: orgId, autoRenew: true }, owner.token, [200, 201]);

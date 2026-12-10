@@ -24,6 +24,17 @@ Thumbs.db
 # Local-only demo applications (never commit)
 dev-local/
 
+# Local QA artifacts (screenshots, browser snapshots, one-off audits)
+.playwright-mcp/
+/*-desktop.png
+/*-mobile.png
+/google-auth-test/
+/Contech_ESP8266_MQTT_Firmware_Review.pdf
+/dev-dialog.txt
+/dev-local.zip
+/room-find.txt
+/scripts/rotate-mqtt-password.sh
+
 # ESP firmware secrets (if a sketch is moved out of dev-local/)
 firmware/**/secrets.h
 

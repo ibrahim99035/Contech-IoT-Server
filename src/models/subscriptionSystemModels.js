@@ -12,6 +12,9 @@ const subscriptionPlanSchema = new mongoose.Schema({
   // Hidden plans (for example enterprise/custom) remain usable by admins but
   // are not returned by the public plans endpoint.
   isPublic: { type: Boolean, default: true },
+  // Optional merchandising badge key (for example `most_popular`). The public
+  // plans endpoint returns it so the landing page does not invent highlights.
+  badge: { type: String },
 }, { timestamps: true });
 
 // ===== Payment Schema =====

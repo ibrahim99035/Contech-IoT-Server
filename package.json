@@ -56,6 +56,7 @@
     "dev": "nodemon server.js",
     "seed:limits": "node src/scripts/seedSubscriptionLimits.js",
     "test": "node test/run-rest.js",
+    "test:organizations": "node test/run-organizations.js",
     "test:sockets": "node test/run-sockets.js",
     "test:timer": "node test/run-timer-status.js",
     "test:presence": "node test/run-presence.js",
