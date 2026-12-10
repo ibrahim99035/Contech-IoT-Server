@@ -3,7 +3,15 @@ const rateLimit = require('express-rate-limit');
 const router = express.Router();
 
 const { protect } = require('../middleware/authMiddleware');
+const { requireFeature } = require('../middleware/accessMiddleware');
+const features = require('../config/features');
 const invitationController = require('../controllers/organizations/invitationController');
+
+const requireOrgInvites = requireFeature(
+  features.isOrgInvitesEnabled,
+  'ORG_INVITES_DISABLED',
+  'Organization invitations are not enabled'
+);
 
 const invitationLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -17,7 +25,7 @@ const invitationLimiter = rateLimit({
   }
 });
 
-router.get('/:token', invitationLimiter, invitationController.previewInvitation);
-router.post('/:token/accept', invitationLimiter, protect, invitationController.acceptInvitation);
+router.get('/:token', requireOrgInvites, invitationLimiter, invitationController.previewInvitation);
+router.post('/:token/accept', requireOrgInvites, invitationLimiter, protect, invitationController.acceptInvitation);
 
 module.exports = router;

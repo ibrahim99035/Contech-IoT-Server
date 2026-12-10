@@ -255,6 +255,27 @@ async function main() {
     // Usage/audit read remains available to the owner.
     await check('organization/audit', 'GET', `/api/organizations/${orgId}/audit`,
       null, owner.token, 200);
+
+    // Feature-flag gating: a disabled feature must look like a missing route (404)
+    // for authenticated and anonymous callers alike.
+    process.env.ORG_MANAGEMENT_ENABLED = 'false';
+    await check('organization/disabled management 404 without auth', 'GET',
+      '/api/organizations', null, null, 404);
+    await check('organization/disabled management 404 with auth', 'GET',
+      `/api/organizations/${orgId}`, null, owner.token, 404);
+    process.env.ORG_MANAGEMENT_ENABLED = 'true';
+
+    process.env.ORG_INVITES_ENABLED = 'false';
+    await check('invitation/disabled invites 404 preview', 'GET',
+      '/api/invitations/disabled-token', null, null, 404);
+    await check('invitation/disabled invites 404 accept', 'POST',
+      '/api/invitations/disabled-token/accept', {}, owner.token, 404);
+    process.env.ORG_INVITES_ENABLED = 'true';
+
+    process.env.ORG_BILLING_ENABLED = 'false';
+    await check('billing/disabled 404', 'POST', '/api/subscription/',
+      { subscriptionPlanId: String(gold._id), organizationId: orgId }, owner.token, 404);
+    process.env.ORG_BILLING_ENABLED = 'true';
   } catch (error) {
     record('test harness', false, error.stack || error.message);
   } finally {

@@ -96,7 +96,7 @@ existing members as residents.
 
 ```bash
 npm run lint
-node test/run-organizations.js      # 49 assertions, needs MongoDB
+node test/run-organizations.js      # 54 assertions, needs MongoDB
 npm test                            # existing REST suite
 node scripts/scan-secrets.js        # if available locally
 ```

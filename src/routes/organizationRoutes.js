@@ -38,7 +38,9 @@ const requireOrgInvites = requireFeature(
   'Organization invitations are not enabled'
 );
 
-router.use(protect, requireOrgManagement);
+// The feature flag must run before auth so a disabled feature is indistinguishable
+// from a missing route (404) for every caller, authenticated or not.
+router.use(requireOrgManagement, protect);
 
 router.get('/', organizationController.listOrganizations);
 router.post('/', validate(createOrganizationSchema), organizationController.createOrganization);

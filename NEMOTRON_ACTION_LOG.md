@@ -163,6 +163,11 @@ The Nemotron work was reviewed end-to-end and the remaining gaps were closed:
   but production is still on the pre-org commit, so the live API does not
   return them yet. Running `seed:limits` after deploy is required.
 - `test:organizations` was not wired into `package.json` or CI.
+- Organization routes ran `protect` before `requireOrgManagement`, so anonymous
+  callers received `401` instead of the documented `404` when the feature was
+  off. Invitation preview/accept routes were not gated by
+  `ORG_INVITES_ENABLED` at all, so a pre-existing invite could still be
+  previewed or accepted while invites were disabled.
 - Local QA screenshots/browser artifacts and a one-off MQTT password script
   were untracked noise.
 
@@ -174,6 +179,8 @@ The Nemotron work was reviewed end-to-end and the remaining gaps were closed:
 - The org test now actually asserts `gold.badge === 'most_popular'`.
 - Landing `Plans.tsx` renders `plan.badge` from the server and localises only
   the label; the middle-price `isPopular` heuristic is gone.
+- Moved `requireOrgManagement` ahead of `protect` and gated invitation
+  preview/accept with `ORG_INVITES_ENABLED`, so disabled features always 404.
 - Added `npm run test:organizations` and a CI step using an isolated database.
 - Added `docs/ORG_ROLLOUT.md` with deploy order, flag enablement, backfill,
   verification, and rollback steps.
@@ -182,8 +189,9 @@ The Nemotron work was reviewed end-to-end and the remaining gaps were closed:
 ### Verification
 
 - `npm test` on a single-node replica set: **164/164 passed**.
-- `npm run test:organizations`: **49/49 passed**, including numeric limits and
-  the Gold `most_popular` badge.
+- `npm run test:organizations`: **54/54 passed**, including numeric limits,
+  the Gold `most_popular` badge, and 404 responses for every disabled feature
+  flag (authenticated and anonymous).
 - `npx eslint src server.js`: **0 errors**.
 - `node scripts/scan-secrets.js`: **clean** (360 tracked files).
 - Landing `npm run lint` and `npm run build`: **pass**.
