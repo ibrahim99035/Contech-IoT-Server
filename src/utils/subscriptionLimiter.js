@@ -280,16 +280,19 @@ class SubscriptionLimiter {
     });
 
     const projected = currentMembers + pendingInvites + (newResidentsCount || 0);
-    const maxMembers = limits.members.perApartment;
+    // Older seeded rows can lack `members`; treat that as unlimited rather than
+    // throwing a TypeError on every resident add.
+    const maxMembers = limits.members?.perApartment ?? null;
+    const withinLimit = maxMembers === null || projected <= maxMembers;
 
     return {
-      canAssign: projected <= maxMembers,
+      canAssign: withinLimit,
       current: currentMembers,
       pendingInvites,
       limit: maxMembers,
       projected,
       billingAccount,
-      message: projected <= maxMembers
+      message: withinLimit
         ? 'Can assign members'
         : `Member limit reached (${maxMembers} per apartment)`
     };

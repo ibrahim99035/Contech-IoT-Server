@@ -25,6 +25,7 @@ const OrganizationMember = require('../src/models/OrganizationMember');
 const ApartmentMembership = require('../src/models/ApartmentMembership');
 const Invitation = require('../src/models/Invitation');
 const Property = require('../src/models/Property');
+const SubscriptionLimits = require('../src/models/SubscriptionLimits');
 const OrganizationAuditLog = require('../src/models/OrganizationAuditLog');
 const {
   SubscriptionPlan,
@@ -94,6 +95,16 @@ async function main() {
       SubscriptionPlan.deleteMany({})
     ]);
     await seedAll();
+
+    // Older rows can lack a limit leaf that was added later (production Gold
+    // and Platinum were missing `members`). The seeder must repair only the
+    // missing leaf and leave admin-edited values untouched.
+    await SubscriptionLimits.updateOne({ planName: 'gold' }, { $unset: { 'limits.members': '' } });
+    await seedAll();
+    const repairedGold = await SubscriptionLimits.findOne({ planName: 'gold' });
+    assert('seed fills missing member limits',
+      repairedGold?.limits?.members?.perApartment === 6,
+      JSON.stringify(repairedGold?.limits?.members || {}));
 
     const makeUser = async (key, role = 'customer') => {
       const user = await User.create({

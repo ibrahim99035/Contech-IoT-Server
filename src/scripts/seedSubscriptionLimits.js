@@ -129,6 +129,25 @@ async function seedSubscriptionPlans() {
   logger.info('Subscription plans seeding completed');
 }
 
+// Add only missing leaf values. Admin-edited limits are preserved; this repairs
+// rows created before a limit key existed (for example `members`).
+function fillMissingLimits(target, defaults) {
+  let changed = false;
+  for (const [key, value] of Object.entries(defaults)) {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      if (!target[key] || typeof target[key] !== 'object') {
+        target[key] = {};
+        changed = true;
+      }
+      if (fillMissingLimits(target[key], value)) changed = true;
+    } else if (target[key] === undefined || target[key] === null) {
+      target[key] = value;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 async function seedSubscriptionLimits() {
   logger.info('Checking subscription limits...');
   
@@ -136,7 +155,17 @@ async function seedSubscriptionLimits() {
     const existingLimit = await SubscriptionLimits.findOne({ planName: limit.planName });
     
     if (existingLimit) {
-      logger.info(`Limit for "${limit.planName}" already exists, skipping`);
+      const current = existingLimit.limits
+        ? (existingLimit.limits.toObject ? existingLimit.limits.toObject() : existingLimit.limits)
+        : {};
+      const merged = JSON.parse(JSON.stringify(current));
+      if (fillMissingLimits(merged, limit.limits)) {
+        existingLimit.limits = merged;
+        await existingLimit.save();
+        logger.info(`Filled missing subscription limits for "${limit.planName}"`);
+      } else {
+        logger.info(`Limit for "${limit.planName}" already exists, skipping`);
+      }
       continue;
     }
     

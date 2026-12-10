@@ -35,8 +35,10 @@ production unless explicitly set.
    ssh root@<vps> 'docker exec contech-api npm run seed:limits'
    ```
 
-   `seed:limits` creates missing `SubscriptionLimits` rows and updates the Gold
-   `badge` to `most_popular`; it skips everything else.
+   `seed:limits` creates missing `SubscriptionLimits` rows, fills any missing
+   limit leaf (for example `members.perApartment` on older Gold/Platinum rows)
+   without overwriting admin-edited values, and updates the Gold `badge` to
+   `most_popular`.
 
 5. Verify the public plans endpoint:
 
@@ -96,7 +98,7 @@ existing members as residents.
 
 ```bash
 npm run lint
-node test/run-organizations.js      # 54 assertions, needs MongoDB
+node test/run-organizations.js      # 55 assertions, needs MongoDB
 npm test                            # existing REST suite
 node scripts/scan-secrets.js        # if available locally
 ```
