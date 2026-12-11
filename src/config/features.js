@@ -13,5 +13,8 @@ module.exports = {
   isOrgManagementEnabled: () => envFlag('ORG_MANAGEMENT_ENABLED', false),
   isOrgBillingEnabled: () => envFlag('ORG_BILLING_ENABLED', false),
   isOrgInvitesEnabled: () => envFlag('ORG_INVITES_ENABLED', false),
+  // Public, aggregate-only marketing metrics. No tenant names, addresses,
+  // online status, alerts, or user counts are ever exposed.
+  isPublicSiteMetricsEnabled: () => envFlag('PUBLIC_SITE_METRICS_ENABLED', false),
   returnInviteToken: () => envFlag('ORG_INVITE_RETURN_TOKEN', process.env.NODE_ENV !== 'production')
 };

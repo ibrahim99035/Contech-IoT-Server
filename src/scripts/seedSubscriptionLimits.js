@@ -20,7 +20,9 @@ const defaultPlans = [
   {
     name: 'free',
     description: 'Basic plan with essential features',
+    descriptionAr: 'خطة أساسية بالمميزات الأساسية',
     price: 0,
+    currency: 'USD',
     billingCycle: 'monthly',
     features: ['Basic Support'],
     trialPeriod: 0,
@@ -29,7 +31,9 @@ const defaultPlans = [
   {
     name: 'gold',
     description: 'Advanced plan for power users',
+    descriptionAr: 'خطة متقدمة للمستخدمين المحترفين',
     price: 29.99,
+    currency: 'USD',
     billingCycle: 'monthly',
     features: ['Premium Support', 'Advanced Analytics', 'Multi-user Access'],
     trialPeriod: 14,
@@ -39,7 +43,9 @@ const defaultPlans = [
   {
     name: 'platinum',
     description: 'Premium plan with maximum features',
+    descriptionAr: 'خطة متميزة بأقصى المميزات',
     price: 99.99,
+    currency: 'USD',
     billingCycle: 'monthly',
     features: ['Premium Support', 'Advanced Analytics', 'Custom Integrations', 'Multi-user Access', 'API Access', 'White-label Options', 'Advanced Security'],
     trialPeriod: 30,
@@ -110,15 +116,37 @@ async function seedSubscriptionPlans() {
 
     if (existingPlan) {
       // Keep the badge in sync for plans that were seeded before the field
-      // existed. Everything else is left untouched so an admin can edit copy,
-      // pricing, or visibility without the seeder reverting it.
+      // existed. Copy fields are filled only when they are genuinely missing in
+      // the database so an admin can edit pricing, currency, or descriptions
+      // without the seeder reverting it. Raw update filters are used because
+      // Mongoose applies schema defaults when hydrating a document.
       if (plan.badge && existingPlan.badge !== plan.badge) {
-        existingPlan.badge = plan.badge;
-        await existingPlan.save();
+        await SubscriptionPlan.updateOne(
+          { _id: existingPlan._id },
+          { $set: { badge: plan.badge } }
+        );
         logger.info(`Updated subscription plan badge: ${plan.name} -> ${plan.badge}`);
-      } else {
-        logger.info(`Plan "${plan.name}" already exists, skipping`);
       }
+
+      for (const field of ['currency', 'descriptionAr']) {
+        if (!plan[field]) continue;
+        const result = await SubscriptionPlan.updateOne(
+          {
+            _id: existingPlan._id,
+            $or: [
+              { [field]: { $exists: false } },
+              { [field]: null },
+              { [field]: '' }
+            ]
+          },
+          { $set: { [field]: plan[field] } }
+        );
+        if (result.modifiedCount > 0) {
+          logger.info(`Filled missing ${field} for subscription plan: ${plan.name}`);
+        }
+      }
+
+      logger.info(`Plan "${plan.name}" checked, existing values preserved`);
       continue;
     }
 

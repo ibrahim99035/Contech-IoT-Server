@@ -4,7 +4,12 @@ const mongoose = require('mongoose');
 const subscriptionPlanSchema = new mongoose.Schema({
   name: { type: String, required: true },
   description: { type: String },
+  // Arabic plan copy is stored alongside the English description so the
+  // landing page never falls back to hardcoded or English-only pricing copy.
+  descriptionAr: { type: String },
   price: { type: Number, required: true },
+  // The public plans endpoint returns this so clients do not hardcode USD.
+  currency: { type: String, default: 'USD', uppercase: true, trim: true },
   billingCycle: { type: String, enum: ['monthly', 'yearly'], required: true },
   features: [{ type: String }], // List of features included in the plan
   trialPeriod: { type: Number, default: 0 }, // Trial days

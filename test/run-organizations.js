@@ -11,6 +11,7 @@
 
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
+const mongoose = require('mongoose');
 
 const { startServer, stopServer } = require('./lib/bootstrap');
 const { request } = require('./lib/httpClient');
@@ -148,6 +149,10 @@ async function main() {
     const gold = plans.find(plan => String(plan.name).toLowerCase() === 'gold');
     assert('subscription/plans exposes numeric limits', Boolean(gold?.limits?.apartments), JSON.stringify(gold?.limits || {}));
     assert('subscription/plans marks Gold popular metadata', gold?.badge === 'most_popular', String(gold?.badge));
+    assert('subscription/plans exposes currency', gold?.currency === 'USD', String(gold?.currency));
+    assert('subscription/plans exposes Arabic description',
+      typeof gold?.descriptionAr === 'string' && gold.descriptionAr.length > 0,
+      String(gold?.descriptionAr));
 
     await check('organization/billing subscribe gold', 'POST', '/api/subscription/',
       { subscriptionPlanId: String(gold._id), organizationId: orgId, autoRenew: true }, owner.token, [200, 201]);
@@ -287,6 +292,34 @@ async function main() {
     await check('billing/disabled 404', 'POST', '/api/subscription/',
       { subscriptionPlanId: String(gold._id), organizationId: orgId }, owner.token, 404);
     process.env.ORG_BILLING_ENABLED = 'true';
+
+    // The seeder must fill new copy fields without overwriting admin edits.
+    const goldId = new mongoose.Types.ObjectId(gold._id);
+    await SubscriptionPlan.collection.updateOne(
+      { _id: goldId },
+      { $unset: { currency: '', descriptionAr: '' } }
+    );
+    const rawBefore = await SubscriptionPlan.collection.findOne({ _id: goldId });
+    assert('seed setup removed currency', rawBefore.currency === undefined);
+    assert('seed setup removed Arabic description', rawBefore.descriptionAr === undefined);
+
+    await seedAll();
+    const rawAfter = await SubscriptionPlan.collection.findOne({ _id: goldId });
+    assert('seed fills missing currency', rawAfter.currency === 'USD', String(rawAfter.currency));
+    assert('seed fills missing Arabic description',
+      typeof rawAfter.descriptionAr === 'string' && rawAfter.descriptionAr.length > 0,
+      String(rawAfter.descriptionAr));
+
+    await SubscriptionPlan.collection.updateOne(
+      { _id: goldId },
+      { $set: { currency: 'EGP', descriptionAr: 'admin-edited Arabic copy' } }
+    );
+    await seedAll();
+    const adminEdited = await SubscriptionPlan.collection.findOne({ _id: goldId });
+    assert('seed preserves admin-edited currency', adminEdited.currency === 'EGP',
+      String(adminEdited.currency));
+    assert('seed preserves admin-edited Arabic description',
+      adminEdited.descriptionAr === 'admin-edited Arabic copy', String(adminEdited.descriptionAr));
   } catch (error) {
     record('test harness', false, error.stack || error.message);
   } finally {

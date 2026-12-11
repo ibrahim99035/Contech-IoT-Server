@@ -86,6 +86,11 @@ jobs:
         env:
           MONGODB_URI: mongodb://127.0.0.1:27017/contech_org_test_db
         run: npm run test:organizations
+
+      - name: Run public metrics integration suite
+        env:
+          MONGODB_URI: mongodb://127.0.0.1:27017/contech_public_metrics_test_db
+        run: npm run test:public-metrics
   # This repository is public. Credentials committed here are readable by
   # anyone, so a leak must fail the build rather than reach main.
   secret-scan:
