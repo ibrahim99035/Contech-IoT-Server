@@ -210,3 +210,37 @@ The Nemotron work was reviewed end-to-end and the remaining gaps were closed:
 - After deploy run `docker exec contech-api npm run seed:limits`.
 - Verify `/api/subscription/plans` returns `limits` and `badge`, then enable
   `ORG_MANAGEMENT_ENABLED` first as described in `docs/ORG_ROLLOUT.md`.
+
+---
+
+## Pass — Public site metrics and localized plan copy
+
+**Commit:** `5f4ee6a` (backend), landing `eb88de5`
+
+### Changes
+- New `GET /api/public/site-metrics` behind `PUBLIC_SITE_METRICS_ENABLED`
+  (default off), rate-limited to 60/min and cached for 600s.
+- Aggregate-only payload: units, devices, rooms, active portfolios. No names,
+  addresses, emails, user counts, online status, or alerts.
+- Landing fetches the endpoint and hides the metrics strip and dashboard totals
+  on failure/empty; sample unit rows stay labelled "Sample units".
+- Plans expose `currency` and `descriptionAr`; the landing renders server
+  currency, localized descriptions, billing cycle, and the server-owned
+  `most_popular` badge.
+- Removed hardcoded dashboard claims (`12 units`, `96 devices`, `92/96`,
+  `2 open alerts`).
+
+### Verification
+- REST suite **164/164**, organization suite **63/63**, public metrics suite
+  **19/19**.
+- Landing build passes; live EN/AR desktop + mobile check: plans render with
+  USD and localized descriptions, Gold badge present, metrics strip hidden,
+  no horizontal overflow, no page errors.
+- Production: health 200; `/api/public/site-metrics` 404 (flag off);
+  `/api/organizations` and `/api/invitations/x` 404; plans include `currency`
+  and `descriptionAr`.
+
+### Rollout decision
+- Backend deployed at `5f4ee6a`, landing at `eb88de5`, metrics flag **off**.
+- Raw production totals are test/demo rows (5 units, 7 rooms, 2 devices, 0
+  active portfolios), so public metrics remain hidden until the data is cleaned.

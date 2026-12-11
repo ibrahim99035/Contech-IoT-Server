@@ -60,3 +60,9 @@ value, that value is served; otherwise the route returns
 `GET /api/subscription/plans` now also returns `currency` and `descriptionAr`.
 `seed:limits` fills those fields only when they are missing, so admin edits are
 preserved.
+
+## Rollout log
+
+| Date | Backend | Landing | `PUBLIC_SITE_METRICS_ENABLED` | Notes |
+|---|---|---|---|---|
+| 2026-12-11 | `5f4ee6a` | `eb88de5` | `false` | Endpoint returns `404 PUBLIC_METRICS_DISABLED`. Production counts are test/demo data (5 units, 7 rooms, 2 devices, 0 active portfolios), so the strip and dashboard totals stay hidden until the data is cleaned. Plans verified with `currency` and `descriptionAr` in EN/AR. |
