@@ -1,6 +1,139 @@
 # Message for Instinct
 
 **From:** Contech IoT Server  
+**Date:** 2026-12-11  
+**Subject:** Plans and public metrics are server-driven — additive, no app binary change
+
+## TL;DR
+
+`GET /api/subscription/plans` now returns `currency` and `descriptionAr` in
+addition to the existing `limits` and `badge`. Treat those fields as the source
+of truth; do not hardcode USD, English-only copy, or numeric limits in the app.
+
+`GET /api/public/site-metrics` now exists but is **disabled in production**
+(`404 PUBLIC_METRICS_DISABLED`). If you show a metrics section, hide it on
+`404`, any failure, an empty response, or all-zero values. There is no fallback
+snapshot.
+
+The changes are additive. Old clients keep working. No app binary update is
+required for compatibility; the work below is about not overriding server data.
+
+## Plan contract
+
+```http
+GET /api/subscription/plans
+```
+
+No auth. Returns active, public plans sorted by price ascending:
+
+```json
+{
+  "success": true,
+  "message": "Plans retrieved successfully",
+  "data": [
+    {
+      "name": "free",
+      "description": "Basic plan with essential features",
+      "descriptionAr": "خطة أساسية بالمميزات الأساسية",
+      "price": 0,
+      "currency": "USD",
+      "billingCycle": "monthly",
+      "features": ["Basic Support"],
+      "trialPeriod": 0,
+      "limits": {
+        "apartments": { "owned": 1, "memberships": 2 },
+        "members": { "perApartment": 3 },
+        "rooms": { "perApartment": 3 },
+        "devices": { "perRoom": 2 },
+        "tasks": { "perDevice": 5, "totalPerUser": 10 }
+      }
+    }
+  ]
+}
+```
+
+Rules:
+
+- Format `price` with `currency` from the same object. `currency` may not be USD.
+- Arabic locale: use `descriptionAr` when present, otherwise `description`.
+- Render a highlight only when `badge === "most_popular"`. The server owns it.
+- Render numeric limits from `limits`; they are admin-edited and can change
+  without a release.
+- If the call fails, show an error state instead of cached or hardcoded plans.
+- `billingCycle` is `"monthly"` or `"yearly"`; render the matching label.
+
+`GET /api/subscription/plans/:id` returns one plan in the same shape, or
+`404 NOT_FOUND`.
+
+## Public metrics contract
+
+```http
+GET /api/public/site-metrics
+```
+
+No auth, rate-limited to 60 requests/minute/IP. When the flag is off:
+
+```json
+{
+  "success": false,
+  "message": "Public site metrics are not enabled",
+  "code": "PUBLIC_METRICS_DISABLED"
+}
+```
+
+When enabled:
+
+```json
+{
+  "success": true,
+  "message": "Site metrics retrieved successfully",
+  "data": {
+    "metrics": [
+      { "key": "units", "value": 5 },
+      { "key": "devices", "value": 2 },
+      { "key": "rooms", "value": 7 },
+      { "key": "portfolios", "value": 0 }
+    ],
+    "updatedAt": "2026-12-11T05:25:05.526Z"
+  }
+}
+```
+
+- Only aggregate counts are returned. No names, addresses, emails, user counts,
+  online status, alerts, or per-tenant rows.
+- `404` means the feature is off. Hide the section.
+- `503 METRICS_UNAVAILABLE` means the database read failed. Hide the section.
+- `429 RATE_LIMITED` means back off; do not retry in a tight loop.
+- Never substitute placeholder numbers when the request fails.
+
+## What Instinct needs to do
+
+1. Read `currency`, `descriptionAr`, `billingCycle`, `badge`, and `limits`
+   directly from the plans response.
+2. Remove any client-side plan price/limit table or USD assumption.
+3. On Arabic, prefer `descriptionAr`; keep `description` as the fallback.
+4. Add a metrics section only if it can hide cleanly on `404`/failure/empty/zero.
+5. Show a plans error banner on fetch failure; do not render stale plans.
+6. Test both flag states: `404` (hide metrics) and `200` (render counts).
+7. Do not log or display any board/room credentials from these responses — they
+   contain none.
+
+## Production state
+
+- Backend deployed: `5f4ee6a` (docs at `25c70d5`); landing: `eb88de5`.
+- Live plans: free `0`, gold `29.99`, platinum `99.99`, all `USD`/`monthly`;
+  gold carries `most_popular`.
+- Metrics flag is **off** because production currently contains test/demo rows
+  (5 units, 7 rooms, 2 devices, 0 active portfolios).
+- Verified: health `200`, plans include `currency` + `descriptionAr`, metrics
+  returns `404 PUBLIC_METRICS_DISABLED`, org endpoints `404`.
+- Landing EN/AR desktop + mobile: plans render, metrics hidden, no overflow.
+
+---
+
+# Previous message: Room secret and per-board MQTT credentials are ready behind feature flags
+
+**From:** Contech IoT Server  
 **Date:** 2026-12-04  
 **Subject:** Room secret and per-board MQTT credentials are ready behind feature flags
 

@@ -3,6 +3,9 @@
 The marketing landing page shows aggregate platform totals. The endpoint is
 unauthenticated, so its payload is deliberately narrow.
 
+- Client contract: [`CLIENT_ENDPOINTS.md`](./CLIENT_ENDPOINTS.md)
+- Maintainer/ops guide: [`DEVELOPER_GUIDE.md`](./DEVELOPER_GUIDE.md)
+
 ## Endpoint
 
 `GET /api/public/site-metrics`
