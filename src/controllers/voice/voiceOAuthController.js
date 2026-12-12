@@ -27,7 +27,7 @@ const COPY = {
     title: 'Connect your Contech account',
     lead: 'Sign in to let this assistant control your smart home.',
     email: 'Email',
-    password: 'Password',
+    passLabel: 'Password',
     submit: 'Connect',
     consent: (platform) => `Allow ${platform} to see and control the lights and switches this Contech account can access.`,
     error: 'Invalid email or password.',
@@ -39,7 +39,7 @@ const COPY = {
     title: 'اربط حساب Contech',
     lead: 'سجّل الدخول للسماح لهذا المساعد بالتحكم في منزلك الذكي.',
     email: 'البريد الإلكتروني',
-    password: 'كلمة المرور',
+    passLabel: 'كلمة المرور',
     submit: 'ربط الحساب',
     consent: (platform) => `اسمح لـ ${platform} برؤية والتحكم في الإضاءة والمفاتيح التي يستطيع هذا الحساب الوصول إليها.`,
     error: 'البريد الإلكتروني أو كلمة المرور غير صحيحة.',
@@ -135,7 +135,7 @@ function renderPage(res, { platformName, requestId, scope, lang, error, status =
       <input type="hidden" name="lang" value="${escapeHtml(lang)}">
       <label for="email">${escapeHtml(copy.email)}</label>
       <input id="email" name="email" type="email" autocomplete="email" required maxlength="254">
-      <label for="password">${escapeHtml(copy.password)}</label>
+      <label for="password">${escapeHtml(copy.passLabel)}</label>
       <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="200">
       <button type="submit">${escapeHtml(copy.submit)}</button>
     </form>
