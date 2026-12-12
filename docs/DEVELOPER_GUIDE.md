@@ -158,6 +158,7 @@ seeder will not revert an existing value.
 | `npm test` | Full REST suite |
 | `npm run test:organizations` | Org layer, plans, limits, badge, seed preservation |
 | `npm run test:public-metrics` | Metrics shape, privacy, caching, flag-off 404, 503 |
+| `npm run test:voice` | Voice OAuth linking, Google/Alexa commands, permissions, revocation, audit |
 
 Tests expect a single-node MongoDB replica set. The suites in this repo were
 run against `127.0.0.1:27019`; CI uses service containers on `27017`.
@@ -168,18 +169,65 @@ Minimum check before committing a change in this area:
 npm test
 npm run test:organizations
 npm run test:public-metrics
-npx eslint src server.js test/run-public-metrics.js test/run-organizations.js
+npm run test:voice
+npx eslint src server.js test/run-public-metrics.js test/run-organizations.js test/run-voice.js
 ```
+
+## Voice assistant layer
+
+Google Home and Alexa deliberately share one path:
+
+```
+adapter (Google intent / Alexa directive)
+  -> voiceAuth (opaque bearer token -> active VoiceAccountLink -> User)
+  -> VoiceControlService (accessService checks, state, MQTT, sockets, audit)
+  -> voiceDeviceMapper (assistant payload shapes)
+```
+
+Files:
+
+| File | Role |
+|---|---|
+| `src/routes/voiceRoutes.js` | OAuth authorize/token/revoke, form parsing, rate limits |
+| `src/controllers/voice/voiceOAuthController.js` | Consent page, login, code/token/revoke handlers |
+| `src/services/voice/voiceTokenService.js` | Opaque tokens, HMAC hashes, rotation, revocation |
+| `src/models/VoiceAccountLink.js` | One active link per platform/user; token hashes |
+| `src/models/VoiceOAuthRequest.js` | Single-use consent request bound to client/redirect/state |
+| `src/models/VoiceAuthorizationCode.js` | Single-use, hashed authorization codes |
+| `src/models/VoiceAuditLog.js` | Command audit trail (no secrets) |
+| `src/services/voice/voiceControlService.js` | Shared listing/query/execute + permissions |
+| `src/services/voice/voiceDeviceMapper.js` | Google/Alexa payload translation incl. HSV↔RGB |
+| `src/middleware/voiceAuth.js` | Bearer-token authentication |
+| `src/middleware/alexaVerifier.js` | Amazon certificate/signature/timestamp verification |
+| `src/controllers/google-assistant/fulfilment-handler.js` | Google SYNC/QUERY/EXECUTE/DISCONNECT |
+| `src/controllers/voice/alexaController.js` | Alexa discovery/directives/report state |
+| `src/routes/googleAssistantRoutes.js` | Google endpoint + `VOICE_GOOGLE_ENABLED` gate |
+| `src/routes/alexaRoutes.js` | Alexa endpoint + `VOICE_ALEXA_ENABLED` gate |
+
+Non-negotiable invariants:
+
+- Both flags stay `false` until console credentials are configured and tested.
+- Never authorize from the token alone: every command re-resolves household
+  access through `accessService`.
+- Never report `online: true` unless `device.isOnline` is true.
+- Never return or log a plaintext token, password, or raw provider payload.
+- Only lights/switches are exposed; unsupported device types stay hidden.
+- New assistant payload fields must be additive; app socket events keep their
+  existing shape.
+
+Full contract and rollout steps: [`VOICE_ASSISTANTS.md`](./VOICE_ASSISTANTS.md).
 
 ## Deployment
 
-1. Push to `main`. CI runs the REST, organization, and public-metrics suites.
+1. Push to `main`. CI runs the REST, organization, public-metrics, and voice
+   suites.
 2. `Publish Docker Image` builds and pushes `ghcr.io/<owner>/contech-iot-server`.
 3. `Deploy to VPS (main -> production)` checks out the same SHA on
    `/opt/contech-smart-home-app`, runs `scripts/provision-secrets.sh`, and
    restarts the stack.
-4. Verify `GET /health` is `200` and `GET /api/public/site-metrics` reflects the
-   intended flag state.
+4. Verify `GET /health` is `200`, `GET /api/public/site-metrics` reflects the
+   intended flag state, and the voice flags are still off unless a console
+   rollout is in progress.
 5. If a deploy is bad, redeploy the previous known-good SHA (for this pass,
    backend `5f4ee6a`; landing rollback is a Vercel rollback).
 
@@ -225,3 +273,7 @@ Keep the change additive: old clients ignore unknown fields.
   `ORG_INVITES_ENABLED` can be enabled.
 - The landing has no Business/Enterprise checkout flow; plan CTAs point at the
   app.
+- Voice assistants are built and tested but disabled. Console ownership,
+  credentials, redirect URIs, and Alexa certification still need to be
+  completed before the flags can be turned on. See
+  [`VOICE_ASSISTANTS.md`](./VOICE_ASSISTANTS.md).

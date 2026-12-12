@@ -44,6 +44,8 @@ const subscriptionRoutes = require('./src/routes/subscriptionRoutes');
 const organizationRoutes = require('./src/routes/organizationRoutes');
 const invitationRoutes = require('./src/routes/invitationRoutes');
 const publicRoutes = require('./src/routes/publicRoutes');
+const voiceRoutes = require('./src/routes/voiceRoutes');
+const alexaRoutes = require('./src/routes/alexaRoutes');
 
 // Admin Routes
 const apartmentAdminRoutes = require('./src/adminRoutes/apartmentAdminRoutes');
@@ -136,6 +138,15 @@ async function startServer() {
       next();
     });
 
+    // Alexa signs the exact request bytes, so capture the raw body for that
+    // route before the global JSON parser consumes it.
+    app.use('/api/voice/alexa', express.json({
+      limit: '128kb',
+      verify: (req, _res, buffer) => {
+        req.rawBody = Buffer.from(buffer);
+      }
+    }));
+
     // JSON body parsing
     app.use(express.json({ limit: '5mb' }));
 
@@ -164,6 +175,8 @@ async function startServer() {
     app.use('/api/organizations', organizationRoutes);
     app.use('/api/invitations', invitationRoutes);
     app.use('/api/public', publicRoutes);
+    app.use('/api/voice/alexa', alexaRoutes);
+    app.use('/api/voice', voiceRoutes);
 
     // ─── Admin Routes ───────────────────────────────────────────────────
     // Mounted BEFORE AdminJS on purpose: these specific /admin/dashboard/* paths

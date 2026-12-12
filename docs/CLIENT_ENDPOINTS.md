@@ -226,6 +226,31 @@ stale-while-revalidate=300`.
 
 ---
 
+## Voice assistants (Google Home / Alexa)
+
+Voice control is assistant-facing, so **no app or landing change is required**.
+Google Home and Alexa link through Contech's OAuth endpoints and call the same
+permission checks as the app:
+
+- `GET /api/voice/oauth/authorize` (login + consent page, English/Arabic)
+- `POST /api/voice/oauth/authorize`
+- `POST /api/voice/oauth/token`
+- `POST /api/voice/oauth/revoke`
+- `POST /api/google-assistant/fulfillment` (Google)
+- `POST /api/voice/alexa` (Alexa)
+
+Both integrations are **disabled by default** (`VOICE_GOOGLE_ENABLED=false`,
+`VOICE_ALEXA_ENABLED=false`), in which case these paths answer `404` with
+`VOICE_GOOGLE_DISABLED` / `VOICE_ALEXA_DISABLED` or `invalid_client` for
+linking. Assistant tokens are opaque, hashed at rest, and never returned to the
+app. Existing app endpoints and their responses are unchanged.
+
+v1 covers lights and switches only: on/off, brightness, and color when
+supported. See [`VOICE_ASSISTANTS.md`](./VOICE_ASSISTANTS.md) for the full
+contract, permission rules and rollout checklist.
+
+---
+
 ## Change policy
 
 - New response fields are additive and may appear without notice.

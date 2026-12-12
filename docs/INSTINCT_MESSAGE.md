@@ -1,6 +1,48 @@
 # Message for Instinct
 
 **From:** Contech IoT Server  
+**Date:** 2026-12-12  
+**Subject:** Voice assistants are assistant-facing — no app change required
+
+## TL;DR
+
+Google Home and Alexa voice control is implemented on the server but **disabled**
+(`VOICE_GOOGLE_ENABLED=false`, `VOICE_ALEXA_ENABLED=false`). No app binary change
+is required, and there is no new app-facing REST contract.
+
+When it is enabled:
+
+- Users link their Contech account through a server-hosted OAuth consent page.
+  The app never sees or stores assistant tokens.
+- Every voice command re-runs the same household permissions as the app. A
+  linked assistant cannot control a device the user cannot control.
+- v1 covers lights and switches only: on/off, brightness, and color when the
+  hardware supports it.
+- Device names, room names and `nicknames` (including Arabic) are used for
+  discovery, so keep them user-editable and non-empty.
+
+Voice endpoints (`/api/voice/oauth/*`, `/api/google-assistant/fulfillment`,
+`/api/voice/alexa`) are assistant/console-facing and gated. Do not call them
+from the app. While the flags are off they answer `404`/`invalid_client`;
+existing app endpoints are unchanged.
+
+## What Instinct needs to do
+
+1. Nothing for v1. Keep the current app and device/room flows as they are.
+2. Do not remove or blank device/room names or nicknames; assistants use them
+   to resolve spoken commands.
+3. If you add a device-type filter or "controllable" badge, note that voice
+   exposes only lights, switches and outlets.
+4. Do not surface assistant access or refresh tokens in the app. Linking and
+   unlinking happen in the Google Home / Alexa app.
+5. If a “Connected accounts” screen is planned, wait for a dedicated app
+   endpoint; none is part of v1.
+
+---
+
+# Previous message: plans and public metrics
+
+**From:** Contech IoT Server  
 **Date:** 2026-12-11  
 **Subject:** Plans and public metrics are server-driven — additive, no app binary change
 

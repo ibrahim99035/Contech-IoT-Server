@@ -16,5 +16,9 @@ module.exports = {
   // Public, aggregate-only marketing metrics. No tenant names, addresses,
   // online status, alerts, or user counts are ever exposed.
   isPublicSiteMetricsEnabled: () => envFlag('PUBLIC_SITE_METRICS_ENABLED', false),
+  // Voice assistant integrations. Off by default; each platform can be enabled
+  // independently once its account-linking credentials are configured.
+  isVoiceGoogleEnabled: () => envFlag('VOICE_GOOGLE_ENABLED', false),
+  isVoiceAlexaEnabled: () => envFlag('VOICE_ALEXA_ENABLED', false),
   returnInviteToken: () => envFlag('ORG_INVITE_RETURN_TOKEN', process.env.NODE_ENV !== 'production')
 };

@@ -23,9 +23,11 @@ function resetRecorded() { recorded.length = 0; }
 function request(basePort, method, path, body = null, token = null, extraHeaders = {}) {
   record(method, path);
   return new Promise((resolve, reject) => {
-    const data = body ? JSON.stringify(body) : '';
+    const data = body
+      ? (typeof body === 'string' ? body : JSON.stringify(body))
+      : '';
     const headers = {
-      'Content-Type': 'application/json',
+      'Content-Type': typeof body === 'string' ? 'application/x-www-form-urlencoded' : 'application/json',
       'Content-Length': Buffer.byteLength(data),
       ...extraHeaders
     };
@@ -40,7 +42,7 @@ function request(basePort, method, path, body = null, token = null, extraHeaders
         res.on('end', () => {
           let json = null;
           try { json = JSON.parse(responseBody); } catch { json = responseBody; }
-          resolve({ statusCode: res.statusCode, body: json });
+          resolve({ statusCode: res.statusCode, body: json, headers: res.headers });
         });
       }
     );

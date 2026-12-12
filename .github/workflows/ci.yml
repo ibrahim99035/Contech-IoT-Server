@@ -91,6 +91,11 @@ jobs:
         env:
           MONGODB_URI: mongodb://127.0.0.1:27017/contech_public_metrics_test_db
         run: npm run test:public-metrics
+
+      - name: Run voice assistant integration suite
+        env:
+          MONGODB_URI: mongodb://127.0.0.1:27017/contech_voice_test_db
+        run: npm run test:voice
   # This repository is public. Credentials committed here are readable by
   # anyone, so a leak must fail the build rather than reach main.
   secret-scan:

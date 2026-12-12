@@ -33,6 +33,8 @@ const subscriptionRoutes = require('../../src/routes/subscriptionRoutes');
 const organizationRoutes = require('../../src/routes/organizationRoutes');
 const invitationRoutes = require('../../src/routes/invitationRoutes');
 const publicRoutes = require('../../src/routes/publicRoutes');
+const voiceRoutes = require('../../src/routes/voiceRoutes');
+const alexaRoutes = require('../../src/routes/alexaRoutes');
 
 const apartmentAdminRoutes = require('../../src/adminRoutes/apartmentAdminRoutes');
 const userAdminRoutes = require('../../src/adminRoutes/userAdminRoutes');
@@ -91,6 +93,12 @@ async function startServer({ httpPort = process.env.PORT || 5090, mongoUri = pro
     res.setHeader('X-Request-Id', req.id);
     next();
   });
+  app.use('/api/voice/alexa', express.json({
+    limit: '128kb',
+    verify: (req, _res, buffer) => {
+      req.rawBody = Buffer.from(buffer);
+    }
+  }));
   app.use(express.json({ limit: '5mb' }));
   app.use(cors({ origin: '*', methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'] }));
 
@@ -127,6 +135,8 @@ async function startServer({ httpPort = process.env.PORT || 5090, mongoUri = pro
   app.use('/api/organizations', organizationRoutes);
   app.use('/api/invitations', invitationRoutes);
   app.use('/api/public', publicRoutes);
+  app.use('/api/voice/alexa', alexaRoutes);
+  app.use('/api/voice', voiceRoutes);
 
   // Admin dashboard routes
   app.use('/admin/dashboard/apartments', apartmentAdminRoutes);

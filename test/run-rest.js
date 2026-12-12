@@ -453,37 +453,34 @@ async function main() {
     await check('subscription/admin-activities admin', 'GET', '/api/subscription/admin-activities', null, A, 200);
     await check('subscription/admin-activities non-admin', 'GET', '/api/subscription/admin-activities', null, C, 403);
 
-    // ── GOOGLE ASSISTANT ──────────────────────────────────────────────
+    // ── GOOGLE ASSISTANT (voice flags default off) ────────────────────
+    // Enabled-path coverage lives in test/run-voice.js; here we only verify the
+    // disabled flag looks like a missing route and does not fall back to app JWT
+    // authentication.
     {
-      const r = await check('gassistant/fulfillment SYNC', 'POST', '/api/google-assistant/fulfillment',
-        { requestId: `req-${rand}`, inputs: [{ intent: 'action.devices.SYNC' }] }, C, 200);
-      record('gassistant/SYNC devices payload', Array.isArray(r.body?.payload?.devices), `count=${r.body?.payload?.devices?.length ?? '?'}`);
+      const r = await check('gassistant/fulfillment SYNC disabled', 'POST', '/api/google-assistant/fulfillment',
+        { requestId: `req-${rand}`, inputs: [{ intent: 'action.devices.SYNC' }] }, C, 404);
+      record('gassistant/disabled code', r.body?.code === 'VOICE_GOOGLE_DISABLED', String(r.body?.code));
     }
-    {
-      const r = await check('gassistant/fulfillment QUERY', 'POST', '/api/google-assistant/fulfillment',
-        { requestId: `req-${rand}`, inputs: [{ intent: 'action.devices.QUERY', payload: { devices: [{ id: S.ids.device1 }] } }] }, C, 200);
-      record('gassistant/QUERY states', !!r.body?.payload?.devices, '');
-    }
-    {
-      const r = await check('gassistant/fulfillment EXECUTE', 'POST', '/api/google-assistant/fulfillment',
-        {
-          requestId: `req-${rand}`,
-          inputs: [{
-            intent: 'action.devices.EXECUTE',
-            payload: {
-              commands: [{
-                devices: [{ id: S.ids.device1 }],
-                execution: [{ command: 'action.devices.commands.OnOff', params: { on: true } }]
-              }]
-            }
-          }]
-        }, C, 200);
-      record('gassistant/EXECUTE success', r.body?.payload?.commands?.[0]?.status === 'SUCCESS', `status=${r.body?.payload?.commands?.[0]?.status ?? '?'}`);
-    }
-    await check('gassistant/fulfillment DISCONNECT', 'POST', '/api/google-assistant/fulfillment',
-      { requestId: `req-${rand}`, inputs: [{ intent: 'action.devices.DISCONNECT' }] }, C, 200);
-    await check('gassistant/fulfillment no-auth', 'POST', '/api/google-assistant/fulfillment',
-      { requestId: 'x', inputs: [{ intent: 'action.devices.SYNC' }] }, null, 401);
+    await check('gassistant/fulfillment QUERY disabled', 'POST', '/api/google-assistant/fulfillment',
+      { requestId: `req-${rand}`, inputs: [{ intent: 'action.devices.QUERY', payload: { devices: [{ id: S.ids.device1 }] } }] }, C, 404);
+    await check('gassistant/fulfillment EXECUTE disabled', 'POST', '/api/google-assistant/fulfillment',
+      {
+        requestId: `req-${rand}`,
+        inputs: [{
+          intent: 'action.devices.EXECUTE',
+          payload: {
+            commands: [{
+              devices: [{ id: S.ids.device1 }],
+              execution: [{ command: 'action.devices.commands.OnOff', params: { on: true } }]
+            }]
+          }
+        }]
+      }, C, 404);
+    await check('gassistant/fulfillment DISCONNECT disabled', 'POST', '/api/google-assistant/fulfillment',
+      { requestId: `req-${rand}`, inputs: [{ intent: 'action.devices.DISCONNECT' }] }, C, 404);
+    await check('gassistant/fulfillment no-auth disabled', 'POST', '/api/google-assistant/fulfillment',
+      { requestId: 'x', inputs: [{ intent: 'action.devices.SYNC' }] }, null, 404);
 
     // ── ADMIN DASHBOARD (/admin/dashboard/*) ──────────────────────────
     await check('admin/users list', 'GET', '/admin/dashboard/users/get-all-users', null, A, 200);
