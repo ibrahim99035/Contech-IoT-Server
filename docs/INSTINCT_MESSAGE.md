@@ -1,6 +1,53 @@
 # Message for Instinct
 
 **From:** Contech IoT Server  
+**Date:** 2026-12-19  
+**Subject:** AWS migration is planned only — please inform Mahmoud
+
+## TL;DR
+
+We have a complete plan to move all Contech server infrastructure from the
+current VPS to AWS. **It is a plan only: nothing has been migrated, no cutover
+date is set, and no app, firmware or landing change is needed now.**
+
+Please **inform Mahmoud** that the AWS migration is planned and share
+[`docs/AWS_MIGRATION_PLAN.md`](./AWS_MIGRATION_PLAN.md).
+
+## What is planned
+
+- Move the API, MongoDB, Redis, Mosquitto MQTT, nginx/TLS, secrets, CI/CD,
+  DNS, backups and observability to AWS, starting on free-tier resources
+  (single `t3.micro` EC2, 30 GB gp3) with a paid/HA phase later.
+- Public hostnames and ports stay the same:
+  `api-bridge.contech-iot.com` (HTTPS/WSS) and
+  `mqtt.contech-iot.com:8883` (MQTT over TLS).
+- App REST/Socket.IO contracts, feature flags and device firmware behaviour
+  do not change.
+
+## Current production state (unchanged)
+
+- `ORG_MANAGEMENT_ENABLED=true`; `ORG_BILLING_ENABLED=false`,
+  `ORG_INVITES_ENABLED=false`.
+- Voice flags remain off; voice endpoints stay `404`.
+- Public site metrics remain off (`404 PUBLIC_METRICS_DISABLED`).
+- No AWS resources have been created; the VPS is still the live host.
+
+## What Instinct needs to do
+
+1. **Inform Mahmoud** that the AWS migration is planned and send him
+   `docs/AWS_MIGRATION_PLAN.md`. Clarify that it is not executed yet.
+2. No app or firmware change now.
+3. Confirm the app and firmware use the hostnames (not a hardcoded IP) for
+   the API and MQTT; a cutover will change DNS to a new IP.
+4. Wait for a separate cutover notice before changing anything. At cutover,
+   devices reconnect to the same hostname and port; no re-flash is expected.
+5. Voice linking, plans, org management and room/MQTT contracts are unchanged.
+
+---
+
+# Previous message: Voice assistants are assistant-facing — no app change required
+
+**From:** Contech IoT Server  
 **Date:** 2026-12-12  
 **Subject:** Voice assistants are assistant-facing — no app change required
 
