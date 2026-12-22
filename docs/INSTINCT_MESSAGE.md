@@ -27,6 +27,36 @@ available to any authenticated user with access to the room.
 - Live endpoint verified: `GET /api/rooms-handler/rooms/<roomId>/offline-id`
   returns `401 NO_TOKEN` without authentication.
 
+## Verification: the offlineId feature is on `main` (2026-12-22)
+
+The feature is committed and pushed to `main`. The current remote head is
+`84c72af`; the feature commit is `f8c444a`
+(`feat(rooms): add stable offline room identifier`).
+
+Files present on `origin/main`:
+
+- `src/utils/roomOfflineId.js`
+- `src/controllers/control/rooms/getRoomOfflineId.js`
+- `src/scripts/backfillRoomOfflineIds.js`
+- `test/run-room-offline-id.js`
+
+Verify directly:
+
+```bash
+git fetch origin main
+git log --oneline origin/main -6
+git grep -n "offlineId" origin/main -- src/models/Room.js src/routes/roomRoutes.js
+```
+
+Expected: `f8c444a` is in the log, `Room.js` contains `offlineId`, and
+`roomRoutes.js` contains `/rooms/:roomId/offline-id`.
+
+Production is running code that includes `f8c444a` (VPS HEAD is `da9ee36`, a
+later docs-only commit), and `GET /api/rooms-handler/rooms/:roomId/offline-id`
+is live. If a checkout does not show the feature, it is stale or on another
+branch — run `git fetch origin main` and check `origin/main`, not just the last
+commit (`84c72af` is docs-only).
+
 ## Clarification: offlineId stability (2026-12-22)
 
 Instinct's note that `offlineId` "is regenerated if lost" is accurate, with
