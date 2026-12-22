@@ -27,6 +27,21 @@ available to any authenticated user with access to the room.
 - Live endpoint verified: `GET /api/rooms-handler/rooms/<roomId>/offline-id`
   returns `401 NO_TOKEN` without authentication.
 
+## Clarification: offlineId stability (2026-12-22)
+
+Instinct's note that `offlineId` "is regenerated if lost" is accurate, with
+context:
+
+- `offlineId` is random and stored by the server. Normal use, credential
+  rotation, and password updates never change it.
+- A new value is generated only if the stored field is missing, unset, null, or
+  empty (self-heal/backfill for legacy rooms). The old value cannot be recovered
+  in that data-loss case.
+- The "would invalidate every existing blob" implication applies only if
+  `offlineId` is used as encryption AAD. The offline-ID task does not use it
+  that way, and no existing blobs depend on `offlineId`.
+- No change is required for the offline-ID task. It is complete.
+
 ## Exact REST contract
 
 ### Create room
