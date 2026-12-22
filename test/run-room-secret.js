@@ -79,7 +79,7 @@ async function main() {
     role: 'customer',
     active: true
   });
-  await User.create({
+  const other = await User.create({
     name: 'Secret Other',
     email: 'secret-other@test.com',
     password: PASSWORD,
@@ -172,7 +172,11 @@ async function main() {
     `match=${serverSecretSurvivesLegacyUpdate}`);
   record('legacy update changes the legacy password', newLegacyMatches === true, `match=${newLegacyMatches}`);
 
-  await check('non-creator cannot rotate the room secret', 'POST',
+  // Give the other user room access so the creator-only rule is exercised
+  // rather than the no-access 404 path.
+  await Apartment.updateOne({ _id: apartment._id }, { $addToSet: { members: other._id } });
+  await Room.updateOne({ _id: room._id }, { $addToSet: { users: other._id } });
+  await check('non-creator with room access cannot rotate the room secret', 'POST',
     `/api/rooms-handler/rooms/${room._id}/rotate-credentials`, null, otherToken, 403);
 
   const list = await check('room list returns rooms', 'GET', '/api/rooms-handler/rooms/user/get-all', null, creatorToken, 200);
@@ -201,12 +205,21 @@ async function main() {
   const legacyStored = legacyRoom ? await Room.findById(legacyRoom._id) : null;
   const legacyMatches = legacyStored ? await legacyStored.matchRoomPassword('LegacyPass123!') : false;
 
-  record('legacy response has no boardConfig', Boolean(legacyData) && legacyData.boardConfig === undefined,
-    legacyData ? `boardConfig=${legacyData.boardConfig}` : 'no data');
+  record('legacy response has offline_id but no rotated credentials',
+    Boolean(legacyData) && Boolean(legacyData.boardConfig)
+      && typeof legacyData.boardConfig.offline_id === 'string'
+      && legacyData.boardConfig.offline_id.length === 32
+      && legacyData.boardConfig.pwd === undefined
+      && legacyData.boardConfig.mqtt_user === undefined
+      && legacyData.boardConfig.mqtt_pass === undefined,
+    legacyData ? `boardConfig=${JSON.stringify(legacyData.boardConfig)}` : 'no data');
   record('legacy client password still works when disabled', legacyMatches === true, `match=${legacyMatches}`);
   record('legacy room has no server secret hash',
     Boolean(legacyStored) && legacyStored.roomSecretHash === undefined,
     legacyStored ? `roomSecretHash=${legacyStored.roomSecretHash}` : 'no room');
+  record('legacy room still receives an offlineId',
+    Boolean(legacyStored) && legacyStored.offlineId === legacyData.boardConfig.offline_id,
+    legacyStored ? `offlineId=${legacyStored.offlineId}` : 'no room');
 
   await stopServer();
   console.log(results.join('\n'));

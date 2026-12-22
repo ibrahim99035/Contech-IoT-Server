@@ -12,6 +12,7 @@ const Room = require('../../../models/Room');
 const logger = require('../../../config/logger');
 const accessService = require('../../../services/accessService');
 const { generateRoomSecret, isRoomSecretGenerationEnabled } = require('../../../utils/roomSecret');
+const { generateOfflineId } = require('../../../utils/roomOfflineId');
 const {
   isMqttProvisioningEnabled,
   generateMqttPassword,
@@ -122,7 +123,12 @@ exports.rotateCredentials = async (req, res) => {
       });
     }
 
-    const boardConfig = {};
+    if (!room.offlineId) {
+      room.offlineId = generateOfflineId();
+      await room.save();
+    }
+
+    const boardConfig = { offline_id: room.offlineId };
     const warnings = [];
     let rotatedAt = new Date();
 

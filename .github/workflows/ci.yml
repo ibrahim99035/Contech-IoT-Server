@@ -96,6 +96,16 @@ jobs:
         env:
           MONGODB_URI: mongodb://127.0.0.1:27017/contech_voice_test_db
         run: npm run test:voice
+
+      - name: Run room secret integration suite
+        env:
+          MONGODB_URI: mongodb://127.0.0.1:27017/contech_room_secret_test_db
+        run: npm run test:room-secret
+
+      - name: Run room offline ID integration suite
+        env:
+          MONGODB_URI: mongodb://127.0.0.1:27017/contech_room_offline_id_test_db
+        run: npm run test:room-offline-id
   # This repository is public. Credentials committed here are readable by
   # anyone, so a leak must fail the build rather than reach main.
   secret-scan:

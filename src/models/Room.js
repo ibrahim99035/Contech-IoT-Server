@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const { ROOM_TYPES } = require('../constants/roomTypes');
 const bcrypt = require('bcryptjs');
+const { generateOfflineId } = require('../utils/roomOfflineId');
 
 
 const roomSchema = new mongoose.Schema({
@@ -35,7 +36,10 @@ const roomSchema = new mongoose.Schema({
   mqttProvisionedAt: { type: Date },
   mqttProvisioningError: { type: String },
   esp_component_connected: { type: Boolean, default: false },
-  esp_id: { type: String }
+  esp_id: { type: String },
+  // Stable, retrievable identifier used by the mobile app and board in offline
+  // mode. Not an authentication secret and never rotated.
+  offlineId: { type: String }
 }, { timestamps: true });
 
 const BCRYPT_HASH_PATTERN = /^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/;
@@ -67,6 +71,9 @@ roomSchema.pre('validate', function (next) {
   if (!this.esp_id) {
     this.esp_id = `esp_${this._id}`;
   }
+  if (!this.offlineId) {
+    this.offlineId = generateOfflineId();
+  }
   next();
 });
 
@@ -75,6 +82,11 @@ roomSchema.pre('validate', function (next) {
 roomSchema.index(
   { esp_id: 1 },
   { unique: true, partialFilterExpression: { esp_id: { $type: 'string' } } }
+);
+
+roomSchema.index(
+  { offlineId: 1 },
+  { unique: true, partialFilterExpression: { offlineId: { $type: 'string' } } }
 );
 
 // Never serialize room credentials. Endpoints that need to return the

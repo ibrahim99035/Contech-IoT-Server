@@ -1,6 +1,113 @@
 # Message for Instinct
 
 **From:** Contech IoT Server  
+**Date:** 2026-12-22  
+**Subject:** Stable offline room ID is live — mobile and firmware contract
+
+## TL;DR
+
+Every room now has a stable `offlineId` that the mobile app can forward to the
+board for offline mode and retrieve again by room ID if the local copy is lost.
+It is fixed for the room's lifetime, is not an authentication secret, and is
+available to any authenticated user with access to the room.
+
+- No feature flag. It is live for all new rooms and backfilled for existing
+  rooms.
+- Old apps and firmware keep working; the changes are additive.
+- `offlineId` is not rotated by `rotate-credentials` or `update-password`.
+- Only authenticated users with room access can read it.
+
+## Exact REST contract
+
+### Create room
+
+`POST /api/rooms-handler/rooms/create`
+
+```json
+{
+  "success": true,
+  "data": {
+    "room": {
+      "_id": "<roomId>",
+      "name": "Bedroom",
+      "espId": "esp_<roomId>",
+      "offlineId": "<32-char-offline-id>"
+    },
+    "boardConfig": {
+      "offline_id": "<32-char-offline-id>",
+      "pwd": "<optional-one-time-room-secret>",
+      "mqtt_user": "board_<roomId>",
+      "mqtt_pass": "<optional-one-time-mqtt-password>"
+    }
+  }
+}
+```
+
+`boardConfig` now always contains `offline_id`. `pwd`, `mqtt_user`, and
+`mqtt_pass` remain optional depending on feature flags and provisioning state.
+
+### Retrieve by room ID
+
+Any authenticated user with access to the room can call:
+
+```http
+GET /api/rooms-handler/rooms/:roomId/offline-id
+Authorization: Bearer <token>
+```
+
+Response `200`:
+
+```json
+{
+  "success": true,
+  "data": {
+    "roomId": "<roomId>",
+    "offlineId": "<32-char-offline-id>"
+  }
+}
+```
+
+- `401` without a token.
+- `404` if the room does not exist or the user has no access.
+- `400` for an invalid room ID.
+
+The same `offlineId` is also included in:
+
+- `GET /api/rooms-handler/rooms/user/get-all`
+- `GET /api/rooms-handler/rooms/apartment/:apartmentId`
+- WebSocket `room-details` and `user-rooms` payloads
+
+### Rotate credentials
+
+`POST /api/rooms-handler/rooms/:roomId/rotate-credentials` now includes the
+unchanged `offline_id` in `boardConfig` alongside any rotated credentials.
+
+## What mobile needs to do
+
+1. Read `offlineId` from room responses and `boardConfig.offline_id` from
+   create/rotate responses.
+2. Forward `offline_id` in the existing board Configuration `POST /set` request.
+3. If the local copy is lost, call
+   `GET /api/rooms-handler/rooms/:roomId/offline-id` and resend `offline_id` to
+   the board. Do not rotate credentials just to recover the offline ID.
+4. Treat it as an opaque 32-character string. Do not use it for authentication.
+
+## What firmware needs to do
+
+1. Accept `offline_id` as an optional field in the existing `POST /set` shape.
+2. Persist it in NVS with a 33-byte minimum buffer (40 bytes recommended).
+3. If `offline_id` is absent, keep the existing stored value.
+4. Use it in offline mode only; never use it for room or MQTT authentication.
+
+Full details are in the updated handoffs:
+`docs/handoffs/mobile-app-room-credentials.md` and
+`docs/handoffs/esp-firmware-room-credentials.md`.
+
+---
+
+# Previous message: AWS migration is planned only — please inform Mahmoud
+
+**From:** Contech IoT Server  
 **Date:** 2026-12-19  
 **Subject:** AWS migration is planned only — please inform Mahmoud
 

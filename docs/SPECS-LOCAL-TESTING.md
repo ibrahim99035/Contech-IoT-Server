@@ -109,9 +109,10 @@ Created directly via MongoDB on production server (bypasses API role restriction
 ### Rooms (`/api/rooms-handler`)
 | Method | Endpoint | Auth | Notes |
 |--------|----------|------|-------|
-| POST | `/rooms/create` | Yes | Body: `{ name, apartment, roomPassword?, type? }`; may return one-time `data.boardConfig` |
-| GET | `/rooms/apartment/:apartmentId` | Yes | Rooms by apartment |
-| GET | `/rooms/user/get-all` | Yes | Rooms by user |
+| POST | `/rooms/create` | Yes | Body: `{ name, apartment, roomPassword?, type? }`; returns `data.room.offlineId` and `data.boardConfig.offline_id`; credentials are one-time when present |
+| GET | `/rooms/apartment/:apartmentId` | Yes | Rooms by apartment; includes `offlineId` |
+| GET | `/rooms/user/get-all` | Yes | Rooms by user; includes `offlineId` |
+| GET | `/rooms/:roomId/offline-id` | Yes | Any user with room access; returns `{ roomId, offlineId }` |
 | PUT | `/rooms/:id/update-name` | Yes | Body: `{ name }` |
 | PUT | `/rooms/:id/update-password` | Yes | Legacy path; body: `{ newPassword }` |
 | POST | `/rooms/:roomId/rotate-credentials` | Yes | Creator-only; body: `{ scope: "room" \| "mqtt" \| "all" }` |

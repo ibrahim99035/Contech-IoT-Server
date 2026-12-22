@@ -4,14 +4,14 @@
 <font color="#ffffff"><h1 style="font-size:28pt; margin:0 0 8pt;">Room Secret &amp; Per-Board MQTT Credentials</h1></font>
 <font color="#ccfbf1"><p style="font-size:13pt; margin:0 0 24pt;">ConTech ESP firmware implementation guide</p></font>
 <font color="#ffffff"><p style="font-size:10pt; margin:0;">Audience: ESP firmware team<br>
-Server release: 8a5de0a<br>
-Document version: 1.0 &middot; 2026-12-04</p></font>
+Server release: offline room ID release<br>
+Document version: 1.1 &middot; 2026-12-22</p></font>
 </td></tr>
 </table>
 
 <table width="100%" cellspacing="0" cellpadding="8">
 <tr><th bgcolor="#ccfbf1" align="left">Document control</th><th bgcolor="#ccfbf1" align="left">Value</th></tr>
-<tr><td><b>Purpose</b></td><td>Persist and use the room secret and per-board MQTT credentials.</td></tr>
+<tr><td><b>Purpose</b></td><td>Persist and use the offline room ID, room secret, and per-board MQTT credentials.</td></tr>
 <tr><td><b>Audience</b></td><td>ESP8266/ESP32 firmware developers.</td></tr>
 <tr><td><b>Server commit</b></td><td><code>8a5de0a</code></td></tr>
 <tr><td><b>Current server state</b></td><td>Deployed. All new feature flags are off.</td></tr>
@@ -20,31 +20,34 @@ Document version: 1.0 &middot; 2026-12-04</p></font>
 </table>
 
 <table width="100%" cellspacing="0" cellpadding="10" bgcolor="#fffbeb">
-<tr><td bgcolor="#fffbeb"><b>Read this first.</b> The board may receive three values from the app: <code>pwd</code>, <code>mqtt_user</code>, and <code>mqtt_pass</code>. Use the per-board MQTT credentials when present; otherwise keep using the shared MQTT account. The room authentication payload field name stays <code>roomPassword</code>.</td></tr>
+<tr><td bgcolor="#fffbeb"><b>Read this first.</b> The board may receive four values from the app: <code>offline_id</code>, <code>pwd</code>, <code>mqtt_user</code>, and <code>mqtt_pass</code>. Persist <code>offline_id</code> when present and use it in offline mode; it is fixed for the room's lifetime and is not an authentication secret. Use the per-board MQTT credentials when present; otherwise keep using the shared MQTT account. The room authentication payload field name stays <code>roomPassword</code>.</td></tr>
 </table>
 
 ## 1. Executive summary
 
-The server now supports two independent credentials:
+The server now supports:
 
-1. **Room secret** &mdash; returned as <code>pwd</code>, used in the ESP auth payload.
-2. **Per-board MQTT credentials** &mdash; returned as <code>mqtt_user</code> and <code>mqtt_pass</code>, used to connect to the broker.
+1. **Offline room ID** &mdash; returned as <code>offline_id</code>, used by the mobile app and board in offline mode.
+2. **Room secret** &mdash; returned as <code>pwd</code>, used in the ESP auth payload.
+3. **Per-board MQTT credentials** &mdash; returned as <code>mqtt_user</code> and <code>mqtt_pass</code>, used to connect to the broker.
 
 The firmware must be forward-compatible:
 
+- If <code>offline_id</code> is present, persist it and keep it across reconnects; if absent, keep the existing stored value.
 - If per-board MQTT credentials are present and valid, connect with them.
 - If they are absent, connect with the existing shared MQTT account.
 - If the room secret is present, use it as <code>roomPassword</code> in the auth request.
 - If it is absent, keep the existing password behavior.
 
 <table width="100%" cellspacing="0" cellpadding="10" bgcolor="#f0fdf4">
-<tr><td bgcolor="#f0fdf4"><b>The only required firmware change:</b> accept the three optional Configuration fields, persist them safely, use per-board MQTT credentials when present, and send the room secret as <code>roomPassword</code> in the existing auth request.</td></tr>
+<tr><td bgcolor="#f0fdf4"><b>The only required firmware change:</b> accept the four optional Configuration fields, persist them safely, use <code>offline_id</code> for offline mode, use per-board MQTT credentials when present, and send the room secret as <code>roomPassword</code> in the existing auth request.</td></tr>
 </table>
 
 ## 2. Credential model
 
 | Value from app | Meaning | Typical length | Firmware use |
 |---|---|---|---|
+| <code>offline_id</code> | Stable room identifier for offline mobile-to-board use | 32 characters | Persist in NVS and use in offline mode; never use for auth |
 | <code>pwd</code> | Server-generated room secret | 32 characters | Send as <code>roomPassword</code> in the auth payload |
 | <code>mqtt_user</code> | Per-board MQTT username | About 30 characters | MQTT client username |
 | <code>mqtt_pass</code> | Per-board MQTT password | 32 characters | MQTT client password |
@@ -61,6 +64,7 @@ The values are opaque strings. Do not trim, hash, encode, or transform them. Val
 The app forwards the fields to the existing board Configuration <code>POST /set</code> flow. The firmware should accept them as optional fields in the existing request shape:
 
 <pre>{
+  "offline_id": "&lt;offline-id&gt;",
   "pwd": "&lt;room-secret&gt;",
   "mqtt_user": "board_&lt;roomId&gt;",
   "mqtt_pass": "&lt;mqtt-password&gt;"
@@ -68,10 +72,11 @@ The app forwards the fields to the existing board Configuration <code>POST /set<
 
 Rules:
 
-- All three fields are optional.
+- All four fields are optional.
 - Apply only the fields that are present and non-empty.
 - Do not erase an existing value because a field is absent from one request.
 - Do not accept unknown fields as credentials.
+- <code>offline_id</code> is stable and not rotated. If the app omits it, keep the stored value. The app may re-fetch it from the server and resend it at any time.
 - Return a clear success/failure result to the app.
 
 ### 3.1 Suggested NVS layout
@@ -80,6 +85,7 @@ Use the firmware's existing naming conventions. The following is a safe starting
 
 | Value | Suggested key | Minimum buffer | Recommended buffer |
 |---|---|---|---|
+| Offline room ID | <code>offline_id</code> | 33 bytes (32 chars + NUL) | 40 bytes |
 | Room secret | <code>room_secret</code> | 33 bytes (32 chars + NUL) | 40 bytes |
 | MQTT username | <code>mqtt_user</code> | 31 bytes (30 chars + NUL) | 40 bytes |
 | MQTT password | <code>mqtt_pass</code> | 33 bytes (32 chars + NUL) | 40 bytes |
@@ -89,10 +95,10 @@ Confirm the actual NVS partition and key names against the current firmware. Do 
 ### 3.2 Write before reconnect
 
 1. Validate the incoming values.
-2. Write all present values to NVS.
+2. Write all present values to NVS, including <code>offline_id</code>.
 3. Commit the NVS write.
-4. Reconnect MQTT with the new credentials.
-5. Authenticate the room with the new secret.
+4. Reconnect MQTT with the new credentials (if credentials changed).
+5. Authenticate the room with the new secret (if the secret changed).
 6. Report success to the app.
 
 <table width="100%" cellspacing="0" cellpadding="10" bgcolor="#fef2f2">
@@ -232,7 +238,7 @@ The board may publish/subscribe to its own topic subtree:
 
 ### 7.1 Fresh board
 
-1. App sends <code>pwd</code>, <code>mqtt_user</code>, <code>mqtt_pass</code>.
+1. App sends <code>offline_id</code>, <code>pwd</code>, <code>mqtt_user</code>, <code>mqtt_pass</code>.
 2. Firmware validates and writes NVS.
 3. Firmware reconnects MQTT with per-board credentials.
 4. Firmware publishes the auth request with the room secret.
@@ -241,8 +247,8 @@ The board may publish/subscribe to its own topic subtree:
 
 ### 7.2 Existing board
 
-1. App calls rotate for the existing room.
-2. App sends the returned values.
+1. App calls rotate for the existing room, or fetches <code>offlineId</code> if only the offline ID is missing.
+2. App sends the returned values, including <code>offline_id</code>.
 3. Firmware writes NVS and reconnects.
 4. Firmware re-authenticates the room.
 5. Firmware reports success.
@@ -252,10 +258,13 @@ The board may publish/subscribe to its own topic subtree:
 - If NVS write fails, do not reconnect with untracked credentials.
 - If MQTT connect fails, keep the board diagnosable and retry with backoff.
 - If room auth fails, do not mark the board as provisioned.
-- If the app loses the response, it must rotate again; the firmware cannot recover a lost plaintext secret.
+- If the app loses a one-time credential response, it must rotate again; the firmware cannot recover a lost plaintext secret.
+- If the app loses <code>offlineId</code>, it re-fetches it from the server and resends <code>offline_id</code>; no credential rotation is required.
 
 ## 8. Security requirements
 
+- <code>offline_id</code> is not an authentication secret. Do not use it to authenticate the board or replace <code>pwd</code>.
+- Only accept <code>offline_id</code> through the existing authorized Configuration <code>POST /set</code> flow.
 - Never log <code>pwd</code>, <code>mqtt_pass</code>, or the full configuration payload.
 - Mask credentials in serial output and diagnostics.
 - Clear temporary buffers after use.
@@ -268,15 +277,18 @@ The board may publish/subscribe to its own topic subtree:
 
 | Case | Expected |
 |---|---|
-| Fresh board with all three fields | Connects with per-board MQTT; auth succeeds |
+| Fresh board with all four fields | Stores offline ID; connects with per-board MQTT; auth succeeds |
 | Fresh board with no MQTT fields | Connects with shared account |
 | Board with only <code>pwd</code> | Uses shared MQTT; auth uses room secret |
-| Board with only MQTT fields | Uses per-board MQTT; auth uses existing room password |
+| Board with only <code>offline_id</code> | Stores offline ID; keeps existing MQTT/auth behavior |
+| Board receives no <code>offline_id</code> | Keeps existing stored offline ID |
+| Board receives a new <code>offline_id</code> | Persists and uses the new value |
+| Rotation room secret only | Board reconnects and auths with new secret; offline ID unchanged |
+| Rotation MQTT only | Board reconnects with new MQTT password; offline ID unchanged |
+| Rotation all | Board reconnects with both new values; offline ID unchanged |
+| App loses offline ID | App re-fetches and resends <code>offline_id</code>; no rotation |
 | Wrong room secret | Auth fails with <code>Invalid room password</code> |
 | Wrong MQTT password | MQTT connect fails; no silent success |
-| Rotation room secret only | Board reconnects and auths with new secret |
-| Rotation MQTT only | Board reconnects with new MQTT password |
-| Rotation all | Board reconnects with both new values |
 | Partial <code>all</code> rotation | Board gets <code>pwd</code>; uses shared MQTT fallback |
 | Power loss during NVS write | No partial credential pair; board remains recoverable |
 | Board tries another room's topic | Broker denies access |
@@ -288,8 +300,9 @@ The board may publish/subscribe to its own topic subtree:
 
 ## 10. Acceptance checklist
 
-- [ ] Firmware accepts <code>pwd</code>, <code>mqtt_user</code>, and <code>mqtt_pass</code> as optional fields.
+- [ ] Firmware accepts <code>offline_id</code>, <code>pwd</code>, <code>mqtt_user</code>, and <code>mqtt_pass</code> as optional fields.
 - [ ] Firmware persists the values in NVS with safe buffer sizes.
+- [ ] Firmware uses <code>offline_id</code> in offline mode and keeps it when omitted.
 - [ ] Firmware uses per-board MQTT credentials when present.
 - [ ] Firmware falls back to the shared account when absent.
 - [ ] Firmware sends the room secret as <code>roomPassword</code>.

@@ -85,6 +85,7 @@ exports.createRoom = async (req, res) => {
     delete roomData.mqttProvisioningStatus;
     delete roomData.mqttProvisionedAt;
     delete roomData.mqttProvisioningError;
+    delete roomData.offlineId;
 
     if (roomSecret) {
       roomData.roomSecretHash = roomSecret;
@@ -199,6 +200,7 @@ exports.createRoom = async (req, res) => {
     room.espId = populatedRoom.esp_id;
 
     const boardConfig = {};
+    if (populatedRoom.offlineId) boardConfig.offline_id = populatedRoom.offlineId;
     if (roomSecret) boardConfig.pwd = roomSecret;
     if (mqttCredentials) {
       boardConfig.mqtt_user = mqttCredentials.mqtt_user;

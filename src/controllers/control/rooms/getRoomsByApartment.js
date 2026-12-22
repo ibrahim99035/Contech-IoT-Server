@@ -140,6 +140,7 @@ exports.getRoomsByApartment = async (req, res) => {
           creator: room.creator,
           espConnected: room.esp_component_connected,
           espId: room.esp_id,
+          offlineId: room.offlineId,
           createdAt: room.createdAt,
           updatedAt: room.updatedAt,
           users: room.users,

@@ -47,7 +47,8 @@ function registerHandlers(io, socket) {
           apartment: room.apartment,
           creator: room.creator,
           accessRole: access.roleName,
-          espConnected: room.esp_component_connected
+          espConnected: room.esp_component_connected,
+          offlineId: room.offlineId
         },
         devices: devices.map(device => ({
           id: device._id,
@@ -195,7 +196,8 @@ function registerHandlers(io, socket) {
             name: room.name,
             apartment: room.apartment,
             creator: room.creator,
-            espConnected: room.esp_component_connected
+            espConnected: room.esp_component_connected,
+            offlineId: room.offlineId
           },
           devices: roomDevices.map(device => ({
             id: device._id,
