@@ -307,7 +307,7 @@ Redis specifics:
    - keep API build/push to GHCR;
    - **add MQTT broker build/push** (`ghcr.io/ibrahim99035/contech-mosquitto:<version>`) for amd64 so the micro only pulls.
 2. `deploy.yml`:
-   - `permissions: id-token: write, contents: read`
+   - add `permissions` with `id-token` write and `contents` read
    - `aws-actions/configure-aws-credentials@v4` with `role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}`
    - `aws ssm send-command` → `scripts/aws/deploy-remote.sh`, wait for completion, print invocation output, fail on non-zero exit
    - remove `VPS_SSH_KEY`, `VPS_HOST`, `VPS_USER`
