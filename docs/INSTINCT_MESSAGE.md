@@ -17,6 +17,16 @@ available to any authenticated user with access to the room.
 - `offlineId` is not rotated by `rotate-credentials` or `update-password`.
 - Only authenticated users with room access can read it.
 
+## Production status (2026-12-22)
+
+- Deployed to the production VPS; `contech-api` is healthy and
+  `/health/ready` returns `200`.
+- Existing rooms backfilled: **7 updated, 0 failed**.
+- Production DB verified: **0 rooms missing `offlineId`, 0 duplicates**, unique
+  partial index present.
+- Live endpoint verified: `GET /api/rooms-handler/rooms/<roomId>/offline-id`
+  returns `401 NO_TOKEN` without authentication.
+
 ## Exact REST contract
 
 ### Create room
