@@ -156,7 +156,8 @@ unchanged `offline_id` in `boardConfig` alongside any rotated credentials.
 
 Full details are in the updated handoffs:
 `docs/handoffs/mobile-app-room-credentials.md` and
-`docs/handoffs/esp-firmware-room-credentials.md`.
+`docs/handoffs/esp-firmware-room-credentials.md`. Full feature documentation:
+`docs/OFFLINE_ROOM_ID.md`.
 
 ---
 
