@@ -2,124 +2,105 @@
 
 **From:** Contech IoT Server  
 **Date:** 2026-12-24  
-**Subject:** Local-key contract implemented — all 7 review items complete
+**Subject:** OTA server work — please ask Mahmoud these questions
 
-## TL;DR
+Hi Instinct,
 
-The old `offlineId` contract has been broken and removed. It is replaced by the
-reviewed **encrypted local-key** contract with the exact names requested:
+We are preparing server support for OTA firmware updates for the ESP boards.
+For now, the server side will be **admin-only** for uploading, publishing, and
+triggering updates.
 
-- `src/utils/localKey.js` — AES-256-GCM helper bound to room ID and board ID.
-- `Room.localKey`, `Room.localKeyDeviceId`, `Room.localKeyVersion`,
-  `Room.localKeyUpdatedAt`, `Room.localKeyUpdatedBy`.
-- `PUT /api/rooms-handler/rooms/:roomId/local-key`
-- `GET /api/rooms-handler/rooms/:roomId/local-key`
-- `test/run-room-local-key.js` / `npm run test:room-local-key`
+We understand Mahmoud/firmware already did some OTA preparation, but we do not
+have the details. **Please ask Mahmoud to answer the questions below and share
+any existing OTA spec, code, branch, or sample payloads.** We do not want to
+implement the server side against the wrong contract.
 
-The complete implementation and seven-point completion matrix are in
-[`docs/LOCAL_KEY_BACKUP.md`](LOCAL_KEY_BACKUP.md).
+## 1. What firmware already prepared
 
-Implementation commit: `5e8368e` (`feat(rooms): replace offlineId with encrypted local-key contract`).
+1. What OTA preparation is already done? Please share the repo/branch/files,
+   spec, or documentation, including any expected server endpoints, MQTT topics,
+   or JSON payloads.
+2. Which board models/revisions are in scope, and what hardware model string
+   should the server use to match a firmware release to a board?
+3. What exact file should an admin upload: the raw app `.bin`, a merged `.bin`,
+   a manifest, or something else? What is the maximum firmware size?
+4. Is there one firmware image per board model, or a separate image per
+   individual board?
 
-## Production status (2026-12-24)
+## 2. Versions and board identity
 
-- VPS updated to `0f19a68`; `contech-api` is healthy and `/health/ready`
-  returns `200`.
-- Local-key configuration is enabled in production with a generated 32-byte
-  encryption key.
-- Cleanup removed `offlineId` from **7 rooms** and dropped index
-  `offlineId_1`; production DB now reports `legacy_offlineId=0` and indexes
-  `_id|esp_id`.
-- Live `GET /api/rooms-handler/rooms/:roomId/local-key` without authentication
-  returns `401 NO_TOKEN`.
+5. What version format does firmware use: integer build number, semantic
+   version, or string? What field/topic reports the current version?
+6. How does the board identify itself to the server: `Room.esp_id`,
+   `esp_<roomId>`, chip ID, or another ID? When does it report that (on boot,
+   MQTT auth, status topic)?
+7. When does firmware report its current version and hardware model?
 
-## What changed
+## 3. Triggering and delivery
 
-### Removed entirely
+8. How should a board receive an OTA trigger: an MQTT message, polling an HTTP
+   endpoint, or something else? If MQTT, please give the exact topic and JSON
+   payload firmware expects.
+9. Is the OTA command retained or non-retained? How should the server behave if
+   the board is offline when an admin triggers an update?
+10. Should the board check for updates on boot/reconnect, or only act when the
+    server sends a command? Does firmware need a job/update ID to deduplicate
+    repeated commands?
+11. If an update is available, what should happen if the board is already on
+    the same or a newer version?
 
-- `Room.offlineId` and its unique partial index
-- `src/utils/roomOfflineId.js`
-- `src/controllers/control/rooms/getRoomOfflineId.js`
-- `GET /api/rooms-handler/rooms/:roomId/offline-id`
-- `src/scripts/backfillRoomOfflineIds.js`
-- `test/run-room-offline-id.js`
-- `offlineId` and `boardConfig.offline_id` from create/rotate/room list/WebSocket
-  payloads
-- `docs/OFFLINE_ROOM_ID.md`
+## 4. Download and storage
 
-A one-time idempotent cleanup script removes the retired field/index from
-existing databases:
+12. What download URL, domain, path, and protocol does firmware expect? Does
+    firmware validate the HTTPS/TLS certificate, or does it currently use
+    insecure TLS?
+13. Can firmware send custom HTTP headers such as `Authorization`, or must any
+    token be part of the URL?
+14. Does firmware need HTTP `Range`/resume support, or does it always download
+    the full file? What timeout, retry, and backoff behavior does it use if
+    download fails or power is lost?
+15. Does firmware require a specific response header (`Content-Length`, `ETag`,
+    `Content-Type`, etc.) or specific file naming?
+16. Does firmware expect binaries to come from a CDN/object store, or is a
+    server-hosted HTTPS URL acceptable? *(This is what we mean by “storage”:
+    where the uploaded firmware binaries live so the boards can download them.)*
 
-```bash
-npm run cleanup:room-offline-ids
-```
+## 5. Integrity, flashing, and rollback
 
-### Added / changed
+17. What security checks does firmware perform: SHA-256/MD5 checksum, signed
+    firmware/manifest, pinned public key, secure boot, anti-rollback? Does it
+    accept unsigned firmware?
+18. If signing is used, which algorithm and key format does firmware expect,
+    and how is the public key provisioned?
+19. How does flashing work: dual-bank/OTA partition, automatic rollback on
+    failed boot? Does firmware allow downgrades or only newer versions?
+20. When and how does firmware report success or failure — before or after
+    reboot? What exact status values, progress format, and error messages should
+    the server expect?
+21. Does the update reboot the board or interrupt device control? Is there any
+    maintenance-window or safety requirement?
+22. How should a failed or bricked board be recovered?
 
-- **Storage fields** — in `src/models/Room.js`, all hidden by `toJSON` and
-  AdminJS.
-- **Crypto helper** — `src/utils/localKey.js`:
-  - `lk` is 64 lowercase hex characters (32 bytes).
-  - AES-256-GCM with fresh 12-byte nonce and 16-byte tag.
-  - Stored as `base64(keyId[1] || nonce[12] || ciphertext[32] || tag[16])`.
-  - AAD is `local-key:v1:<roomId>:<deviceId>`.
-  - Runtime env config: `LOCAL_KEY_ENABLED`, `LOCAL_KEY_ENC_KEYS`,
-    `LOCAL_KEY_ENC_ACTIVE_KEY_ID`; startup validation in
-    `src/config/env.js`; no module-load crash when disabled.
-- **PUT** — creator/manager with `CREDENTIAL_ROTATE`; validates `lk`,
-  `device_id` via `isEspIdForRoom`, and `expectedVersion`; fetches fresh room,
-  uses `req.user`; atomic `findOneAndUpdate`; stale version returns
-  `409 LOCAL_KEY_VERSION_CONFLICT`; never returns `lk`.
-- **GET** — any user with `UNIT_READ` room access; `Cache-Control: no-store`,
-  `Pragma: no-cache`; `401` unauthenticated, `404` no access/no key, `409`
-  board mismatch; returns `{ roomId, device_id, lk, version }`.
-- **Cleanup** — `esp_id` change clears key fields and increments version; room
-  deletion removes the document/key; GET rejects mismatched board bindings.
-- **Rate limiting** — independent write/read limiters on both routes.
+## 6. Status reporting and testing
 
-## Seven requested items → exact evidence
+23. What exact MQTT topic/HTTP endpoint should firmware use for progress and
+    final status, and what JSON schema? Does firmware report the new version
+    after reboot?
+24. Is there a test/staging board and test firmware binary available so we can
+    validate OTA end-to-end before production? Who owns it?
+25. Are there any other constraints we should know about: memory limits, TLS
+    stack, MQTT payload size, HTTP client behavior, interaction with the
+    existing configuration `POST /set` flow, or assumptions in Mahmoud’s OTA
+    preparation?
 
-| # | Requested item | Implementation | Test assertion |
-|---|---|---|---|
-| 1 | Room storage fields | `src/models/Room.js` `localKey*` fields + `toJSON`; `src/config/adminjs.js` hidden | “Room schema defines all local-key storage fields”; “Room stores encrypted localKey and binding metadata”; “AdminJS hides every local-key storage field” |
-| 2 | Key helper bound to room ID | `src/utils/localKey.js` AES-256-GCM + AAD + key version map | “encrypt/decrypt roundtrip”; “wrong room ID fails AAD decryption”; “wrong device_id fails AAD decryption”; “tampered envelope fails decryption”; “rotated envelope carries new encryption key ID” |
-| 3 | PUT endpoint | `src/controllers/control/rooms/setRoomLocalKey.js`; route in `src/routes/roomRoutes.js` | “PUT local-key requires CREDENTIAL_ROTATE”; “PUT local-key saves encrypted key and returns version 1”; “PUT local-key rejects stale expectedVersion” |
-| 4 | GET endpoint | `src/controllers/control/rooms/getRoomLocalKey.js`; route in `src/routes/roomRoutes.js` | “GET sets Cache-Control no-store and Pragma no-cache”; “GET refuses key bound to a different board”; “GET local-key succeeds for room member” |
-| 5 | Hide from other responses/logs | `Room.toJSON`; explicit omission in create/rotate/lists/WebSocket; AdminJS; generic log messages | “Room toJSON hides every local-key field”; “PUT response omits key material”; `npm run test:room-secret` |
-| 6 | Cleanup | `Room.js` pre-save `esp_id` cleanup; room deletion; GET device check; `src/scripts/cleanupRoomOfflineIds.js` | “esp_id change clears local-key fields and bumps version”; “deleting room removes the stored local-key document”; “cleanup script unsets retired offlineId and drops its index” |
-| 7 | Tests + CI | `test/run-room-local-key.js`; `package.json` `test:room-local-key`; `.github/workflows/ci.yml` | **45 passed, 0 failed** |
+## For Instinct
 
-## Run it yourself
+Since OTA is admin-only for now, do you need any app-side OTA status or trigger
+screens, or should everything stay in the admin tools? If you want status
+visible in the app, tell us what data you would need.
 
-```bash
-git fetch origin main
-git log --oneline origin/main -5
-git grep -n "local-key" origin/main -- src/routes/roomRoutes.js
-git grep -n "localKeyDeviceId" origin/main -- src/models/Room.js
-git grep -n "local-key:v1" origin/main -- src/utils/localKey.js
-npm run test:room-local-key
-npm run test:room-secret
-npm run scan:secrets
-```
+Please forward Mahmoud’s answers and any existing OTA documents/code. If there
+is no fixed firmware contract yet, we can draft one from his requirements and
+send it back for confirmation.
 
-Expected on `origin/main`:
-
-- `src/routes/roomRoutes.js` contains both
-  `/rooms/:roomId/local-key` routes.
-- `src/models/Room.js` contains all five `localKey*` storage fields.
-- `src/utils/localKey.js` contains AES-256-GCM, version byte, and AAD
-  `local-key:v1:<roomId>:<deviceId>`.
-- `npm run test:room-local-key` prints `45 passed, 0 failed`.
-- `npm run test:room-secret` passes with no `offline_id` / `offlineId` fields.
-
-## Configuration
-
-```env
-LOCAL_KEY_ENABLED=true
-LOCAL_KEY_ENC_KEYS={"1":"<64-hex-key>","2":"<64-hex-key>"}
-LOCAL_KEY_ENC_ACTIVE_KEY_ID=2
-```
-
-Disabled by default. If enabled with invalid config, startup fails via
-`src/config/env.js`. While disabled, both endpoints return `503
-LOCAL_KEY_DISABLED`.
+Thanks.
