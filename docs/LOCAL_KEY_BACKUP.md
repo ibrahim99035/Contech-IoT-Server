@@ -6,7 +6,8 @@ authenticated data (AAD) to the room and board. The plaintext 64-hex key is
 returned only by the dedicated no-store endpoint.
 
 This document maps every requested item to the code, endpoint, and test that
-implements it.
+implements it. Implementation commit: `5e8368e`
+(`feat(rooms): replace offlineId with encrypted local-key contract`).
 
 ## Contract
 

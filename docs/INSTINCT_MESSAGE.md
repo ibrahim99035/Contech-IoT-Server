@@ -19,6 +19,8 @@ reviewed **encrypted local-key** contract with the exact names requested:
 The complete implementation and seven-point completion matrix are in
 [`docs/LOCAL_KEY_BACKUP.md`](LOCAL_KEY_BACKUP.md).
 
+Implementation commit: `5e8368e` (`feat(rooms): replace offlineId with encrypted local-key contract`).
+
 ## What changed
 
 ### Removed entirely
