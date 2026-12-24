@@ -21,6 +21,18 @@ The complete implementation and seven-point completion matrix are in
 
 Implementation commit: `5e8368e` (`feat(rooms): replace offlineId with encrypted local-key contract`).
 
+## Production status (2026-12-24)
+
+- VPS updated to `0f19a68`; `contech-api` is healthy and `/health/ready`
+  returns `200`.
+- Local-key configuration is enabled in production with a generated 32-byte
+  encryption key.
+- Cleanup removed `offlineId` from **7 rooms** and dropped index
+  `offlineId_1`; production DB now reports `legacy_offlineId=0` and indexes
+  `_id|esp_id`.
+- Live `GET /api/rooms-handler/rooms/:roomId/local-key` without authentication
+  returns `401 NO_TOKEN`.
+
 ## What changed
 
 ### Removed entirely

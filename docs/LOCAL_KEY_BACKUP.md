@@ -9,6 +9,10 @@ This document maps every requested item to the code, endpoint, and test that
 implements it. Implementation commit: `5e8368e`
 (`feat(rooms): replace offlineId with encrypted local-key contract`).
 
+Production status (2026-12-24): VPS at `0f19a68`, `contech-api` healthy,
+`/health/ready` → `200`, local-key enabled, retired field removed from 7 rooms,
+`offlineId_1` index dropped, unauthenticated local-key request → `401 NO_TOKEN`.
+
 ## Contract
 
 | Concept | Exact name |
