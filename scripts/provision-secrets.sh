@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 #
 # Idempotent provisioning of the untracked runtime secrets that docker-compose
-# bind-mounts. Safe to run on every deploy: anything already present is left
-# untouched. This exists so a fresh host can rebuild the stack without manual,
-# undocumented steps.
+# bind-mounts. Safe to run on every deploy: existing Mongo keys/certs are left
+# untouched, while the Mosquitto user is re-synced from .env so a changed
+# MQTT_PASSWORD cannot leave the broker with a stale hash. This exists so a
+# fresh host can rebuild the stack without manual, undocumented steps.
 #
 # Provisions:
 #   - mongodb/keyfile        (replica-set keyFile, mode 400, uid:gid 999)
 #   - mosquitto/config/passwd (MQTT credentials from MQTT_USERNAME/MQTT_PASSWORD)
 #   - mosquitto/certs/*       (TLS cert for the broker, from nginx/ssl)
+#   - local-key keyring       (validated; encrypted backup kept outside the repo)
 # and verifies (but does not create) the nginx TLS certificates, which are
 # populated by the certbot deploy hook. It also re-asserts ownership of the
 # MongoDB data volumes so the broker can run as the unprivileged 999 user.
@@ -21,6 +23,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
+PROJECT="${COMPOSE_PROJECT_NAME:-$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' .env 2>/dev/null | tail -n1 | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")}"
+PROJECT="${PROJECT:-$(basename "$ROOT")}"
 
 log() { printf '[provision] %s\n' "$*"; }
 
@@ -45,22 +49,49 @@ fi
 
 # ── 2. Mosquitto password file ──────────────────────────────────────────────
 PASSFILE="mosquitto/config/passwd"
-if [ -s "$PASSFILE" ]; then
-  log "mosquitto passwd present"
-else
-  MQTT_USERNAME="${MQTT_USERNAME:-$(get_env MQTT_USERNAME)}"
-  MQTT_PASSWORD="${MQTT_PASSWORD:-$(get_env MQTT_PASSWORD)}"
-  if [ -z "${MQTT_USERNAME}" ] || [ -z "${MQTT_PASSWORD}" ]; then
-    log "ERROR: MQTT_USERNAME/MQTT_PASSWORD not set (env or .env); cannot create $PASSFILE"
-    exit 1
-  fi
-  mkdir -p mosquitto/config
-  docker run --rm \
-    -v "$ROOT/mosquitto/config:/mosquitto/config" \
-    eclipse-mosquitto:2.0.18 \
-    mosquitto_passwd -b -c /mosquitto/config/passwd "$MQTT_USERNAME" "$MQTT_PASSWORD"
-  log "created $PASSFILE"
+MQTT_USERNAME="${MQTT_USERNAME:-$(get_env MQTT_USERNAME)}"
+MQTT_PASSWORD="${MQTT_PASSWORD:-$(get_env MQTT_PASSWORD)}"
+
+if [ -z "${MQTT_USERNAME}" ] || [ -z "${MQTT_PASSWORD}" ]; then
+  log "ERROR: MQTT_USERNAME/MQTT_PASSWORD not set (env or .env); cannot provision $PASSFILE"
+  exit 1
 fi
+
+if [ -s "$PASSFILE" ]; then
+  log "mosquitto passwd present; syncing user $MQTT_USERNAME"
+else
+  log "creating $PASSFILE"
+fi
+
+mkdir -p mosquitto/config
+
+# Update/add the configured user. No -c: that recreates the file and deletes
+# every other MQTT account. This also keeps the broker in sync when
+# MQTT_PASSWORD changes in .env instead of silently keeping the old hash.
+docker run --rm \
+  -v "$ROOT/mosquitto/config:/mosquitto/config" \
+  eclipse-mosquitto:2.0.18 \
+  mosquitto_passwd -b /mosquitto/config/passwd "$MQTT_USERNAME" "$MQTT_PASSWORD"
+
+# The official image entrypoint runs `chown -R mosquitto:mosquitto /mosquitto`
+# on every start, so the steady state is uid/gid 1883. What matters is that
+# the broker can read it; 640 with that ownership is correct.
+if chown 1883:1883 "$PASSFILE" 2>/dev/null; then
+  chmod 640 "$PASSFILE"
+else
+  log "WARN: could not chown $PASSFILE to 1883:1883; leaving it mode 644 so the broker can read it"
+  chmod 644 "$PASSFILE"
+fi
+
+# Fail loudly rather than deploy a broker that cannot read its password file.
+if ! docker run --rm -u 1883:1883 --entrypoint sh \
+  -v "$ROOT/mosquitto/config:/mosquitto/config:ro" \
+  eclipse-mosquitto:2.0.18 \
+  -c 'test -r /mosquitto/config/passwd'; then
+  log "ERROR: uid 1883 cannot read $PASSFILE; mosquitto will reject all MQTT clients"
+  exit 1
+fi
+log "synced MQTT user $MQTT_USERNAME in $PASSFILE"
 
 # ── 3. TLS certificates (verify + fan out to the broker) ────────────────────
 if [ -s nginx/ssl/contech-iot.com.fullchain.pem ] && [ -s nginx/ssl/contech-iot.com.privkey.pem ]; then
@@ -70,11 +101,64 @@ else
   log "WARN: nginx/ssl certs missing; the certbot deploy hook must populate them before 'up'"
 fi
 
-# ── 4. MongoDB data-volume ownership (non-root runtime) ─────────────────────
+# ── 4. Local-key keyring (validate, restore-or-create, encrypted backup) ───
+# Never overwrite an existing keyring. Generating a fresh key is allowed only
+# when no MongoDB data volume exists yet; if a volume exists and keys are
+# missing, the helper restores from the encrypted backup or fails the deploy
+# before the running stack is torn down.
+LOCAL_KEY_CONFIG_DIR="${LOCAL_KEY_CONFIG_DIR:-${HOME}/.config/contech-local-key}"
+MONGO_VOLUME="${PROJECT}_mongodb-data"
+ALLOW_LOCAL_KEY_GENERATE=false
+if docker volume inspect "$MONGO_VOLUME" >/dev/null 2>&1; then
+  ALLOW_LOCAL_KEY_GENERATE=false
+elif docker info >/dev/null 2>&1; then
+  # Docker is reachable and the data volume is absent, so this host has no
+  # existing encrypted envelopes to orphan.
+  ALLOW_LOCAL_KEY_GENERATE=true
+else
+  log "ERROR: cannot inspect Docker volumes to decide whether local-key generation is safe"
+  exit 1
+fi
+
+if command -v node >/dev/null 2>&1; then
+  LOCAL_KEY_ARGS=(
+    "$ROOT/src/scripts/provisionLocalKeyKeyring.js"
+    --env-file "$ROOT/.env"
+    --backup-dir "$LOCAL_KEY_CONFIG_DIR"
+  )
+  if [ "$ALLOW_LOCAL_KEY_GENERATE" = "true" ]; then
+    LOCAL_KEY_ARGS+=(--allow-generate)
+  fi
+  node "${LOCAL_KEY_ARGS[@]}"
+else
+  mkdir -p "$LOCAL_KEY_CONFIG_DIR"
+  chmod 700 "$LOCAL_KEY_CONFIG_DIR" 2>/dev/null || true
+  LOCAL_KEY_ARGS=(
+    /app/src/scripts/provisionLocalKeyKeyring.js
+    --env-file /app/.env
+    --backup-dir /config
+  )
+  if [ "$ALLOW_LOCAL_KEY_GENERATE" = "true" ]; then
+    LOCAL_KEY_ARGS+=(--allow-generate)
+  fi
+  docker run --rm --user "$(id -u):$(id -g)" \
+    -v "$ROOT:/app" \
+    -v "$LOCAL_KEY_CONFIG_DIR:/config" \
+    -w /app \
+    -e LOCAL_KEY_BACKUP_PASSPHRASE \
+    -e LOCAL_KEY_ENABLED \
+    -e LOCAL_KEY_ENC_KEYS \
+    -e LOCAL_KEY_ENC_ACTIVE_KEY_ID \
+    node:22-alpine \
+    node "${LOCAL_KEY_ARGS[@]}"
+fi
+log "local-key keyring validated and backed up in $LOCAL_KEY_CONFIG_DIR"
+log "WARN: keep an off-host copy of the encrypted backup and store its passphrase separately"
+
+# ── 5. MongoDB data-volume ownership (non-root runtime) ─────────────────────
 # docker-compose runs mongod as uid:gid 999:999. Existing volumes are already
 # 999-owned; this makes a freshly created volume safe on a clean host too. The
 # broker image is reused so no extra pull is required.
-PROJECT="${COMPOSE_PROJECT_NAME:-$(basename "$ROOT")}"
 if docker image inspect mongo:7.0 >/dev/null 2>&1; then
   for vol in mongodb-data mongodb-config; do
     name="${PROJECT}_${vol}"

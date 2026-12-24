@@ -197,22 +197,20 @@ function assertNoUnexpectedErrors(responses, allowed = []) {
 }
 
 /**
- * Build the ACL set for a board. Both the stored esp_id and the legacy
- * esp_<roomId> topic form are covered so a board can migrate without a
- * broker-side gap.
+ * Build the ACL set for a board using only its persisted/effective board id.
+ * The legacy esp_<roomId> topic is not added when the room has a custom
+ * esp_id, so the broker ACL matches the server-side identity binding.
  * @param {string} roomId
  * @param {string} espId
  * @returns {Array<{acltype: string, topic: string, allow: boolean, priority: number}>}
  */
 function buildBoardAcls(roomId, espId) {
-  const boardIds = new Set([String(espId || ''), `esp_${roomId}`].filter(Boolean));
+  const boardId = String(espId || `esp_${roomId}` || '').trim();
+  if (!boardId) return [];
   const acls = [];
-
-  for (const boardId of boardIds) {
-    const topic = `home-automation/esp/${boardId}/#`;
-    for (const acltype of ['publishClientSend', 'publishClientReceive', 'subscribePattern']) {
-      acls.push({ acltype, topic, allow: true, priority: 0 });
-    }
+  const topic = `home-automation/esp/${boardId}/#`;
+  for (const acltype of ['publishClientSend', 'publishClientReceive', 'subscribePattern']) {
+    acls.push({ acltype, topic, allow: true, priority: 0 });
   }
 
   const roomTopic = `home-automation/esp/room/${roomId}/#`;

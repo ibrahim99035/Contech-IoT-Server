@@ -30,7 +30,8 @@ base64(encryptionKeyId[1 byte] || nonce[12 bytes] || ciphertext[64 bytes] || tag
 ```
 
 The ciphertext is 64 bytes because the 64-character hex string is encrypted as
-UTF-8. The decoded envelope is 93 bytes.
+UTF-8. The decoded envelope must be exactly 93 bytes; stored values with any
+other length, non-canonical base64, or key ID 0 are rejected as malformed.
 
 AAD is:
 
@@ -56,8 +57,10 @@ LOCAL_KEY_ENC_ACTIVE_KEY_ID=2
   keys (64 hex characters or 32-byte base64).
 - New writes use `LOCAL_KEY_ENC_ACTIVE_KEY_ID`; reads select the key by the
   leading envelope key ID.
-- Missing/unusable key material fails startup because no stored envelope can be
-  read. An invalid active key ID starts the process in read-only mode: reads
+- Missing or unusable key material is non-fatal at startup so a deploy cannot
+  take down the API. The server logs a warning and starts in degraded mode;
+  local-key routes return `503 LOCAL_KEY_NOT_CONFIGURED` until a valid keyring
+  is configured. An invalid active key ID starts the process read-only: reads
   using valid keys continue and writes return `503 LOCAL_KEY_NOT_CONFIGURED`.
 - While disabled, both local-key routes return `503` with
   `LOCAL_KEY_DISABLED`.
@@ -66,7 +69,29 @@ LOCAL_KEY_ENC_ACTIVE_KEY_ID=2
 
 The database backups do not contain the encryption key material. Before
 enabling the feature on a host, create an encrypted off-host backup of the
-keyring:
+keyring.
+
+### Deployment provisioning
+
+`scripts/provision-secrets.sh` validates the keyring on every deploy and calls
+`src/scripts/provisionLocalKeyKeyring.js`:
+
+- Existing key material is never overwritten.
+- If keys are missing and an encrypted backup plus passphrase are available,
+  the keyring is restored from that backup.
+- If keys and backup are both missing, a fresh key ID 1 is generated only when
+  no existing MongoDB data volume is present.
+- The encrypted backup is created or refreshed atomically in
+  `~/.config/contech-local-key/keyring-backup.json` (mode `600`), and its
+  restore is verified without printing secrets. The passphrase comes from
+  `LOCAL_KEY_BACKUP_PASSPHRASE` or
+  `~/.config/contech-local-key/backup-passphrase.txt` (mode `600`).
+- Existing backups are never replaced when their passphrase is missing or does
+  not decrypt them.
+- Keep the encrypted backup and passphrase in separate secure storage locations,
+  and keep at least one backup copy off-host.
+
+### Manual backup and restore
 
 ```bash
 LOCAL_KEY_BACKUP_PASSPHRASE='<passphrase>' \
@@ -106,22 +131,25 @@ limiter → async controller.
 
 - Requires `CREDENTIAL_ROTATE` (room owner/manager or platform admin).
 - Validates the room ObjectId, `lk` format, `device_id` ownership against the
-  room's `esp_id`/legacy `esp_<roomId>`, and non-negative integer
+  room's persisted `esp_id` (with the legacy `esp_<roomId>` alias accepted only
+  when the room has no custom persisted board ID), and non-negative integer
   `expectedVersion`.
 - Encrypts with AAD from the server-owned room ID and validated `device_id`.
-- Atomically updates with `localKeyVersion === expectedVersion`. A mismatch
-  returns `409 LOCAL_KEY_VERSION_CONFLICT` with `currentVersion`.
+- `expectedVersion: 0` atomically creates only when the room has no stored key,
+  including after re-pairing incremented `localKeyVersion`. Updates to an
+  existing key require the exact `localKeyVersion`. A mismatch returns
+  `409 LOCAL_KEY_VERSION_CONFLICT` with `currentVersion`.
 - Success `200` returns only `{ roomId, device_id, version }`; it never echoes
   `lk` or the envelope.
 - Mismatched `device_id` returns `400 LOCAL_KEY_DEVICE_MISMATCH`.
 
 ### GET
 
-Middleware: `protect` → `requireRoomAccess(CREDENTIAL_ROTATE)` → read rate
+Middleware: `protect` → `requireRoomAccess(DEVICE_CONTROL)` → read rate
 limiter → async controller.
 
-- Requires `CREDENTIAL_ROTATE`; residents, viewers, and operators receive
-  `403`.
+- Requires `DEVICE_CONTROL`, so residents, operators, owners, managers, and
+  platform admins with room access can read; viewers receive `403`.
 - Sets `Cache-Control: no-store, max-age=0` and `Pragma: no-cache` on every
   response.
 - Missing token → `401`; no room access or no stored key → `404`.
@@ -135,9 +163,21 @@ limiter → async controller.
 Removing a user's access blocks future reads immediately. Rotating a disclosed
 key requires saving a new `lk` through the versioned PUT endpoint.
 
+### Board delivery
+
+The server does not push `lk` to boards. The mobile app reads `lk` through
+`GET /local-key` or supplies a new value through `PUT /local-key`, then sends
+that value to the board through the board configuration `POST /set` flow
+alongside `pwd`, `mqtt_user`, and `mqtt_pass`. Firmware stores `lk` in NVS and
+never echoes it. See the mobile and ESP firmware handoffs for the wire contract.
+
 ## Re-pair and deletion
 
-- Changing `esp_id` clears local-key fields and increments `localKeyVersion`.
+- Changing `esp_id` clears local-key fields and increments `localKeyVersion`,
+  for both document saves and query updates (`updateOne`, `updateMany`,
+  `findOneAndUpdate`, `findByIdAndUpdate`).
+- After re-pair, `GET` returns `404`; a new key can be created with
+  `PUT expectedVersion: 0` and receives the next monotonic version.
 - Deleting a room removes its stored local key.
 - Local-key fields are hidden from normal serialization, AdminJS, room lists,
   room creation/rotation responses, WebSocket payloads, and legacy admin
@@ -148,5 +188,5 @@ key requires saving a new `lk` through the versioned PUT endpoint.
 ```bash
 npm run test:room-local-key
 npm run test:room-secret
-npm run scan:secrets
+node scripts/scan-secrets.js
 ```

@@ -15,8 +15,9 @@ const ESP_ROOM_ID_PATTERN = /^esp_([0-9a-f]{24})$/i;
 
 /**
  * Resolve the room for an ESP topic after an API restart. The in-memory auth
- * mapping is preferred; otherwise look up the persisted board id, with a
- * legacy fallback for rooms whose topic is still `esp_<roomId>`.
+ * mapping is preferred; otherwise look up the persisted board id. The legacy
+ * `esp_<roomId>` alias is accepted only for rooms that have no custom persisted
+ * board id.
  * @param {string} espId
  * @returns {Promise<string|null>}
  */
@@ -33,15 +34,24 @@ async function resolveRoomIdForEsp(espId) {
   const match = ESP_ROOM_ID_PATTERN.exec(id);
   if (!match) return null;
 
-  const legacyRoomId = match[1];
-  const exists = await Room.exists({ _id: legacyRoomId });
-  return exists ? legacyRoomId : null;
+  const legacyRoomId = match[1].toLowerCase();
+  const legacyRoom = await Room.findOne({
+    _id: legacyRoomId,
+    $or: [
+      { esp_id: id },
+      { esp_id: { $exists: false } },
+      { esp_id: null },
+      { esp_id: '' }
+    ]
+  }).select('_id').lean();
+  return legacyRoom ? String(legacyRoom._id) : null;
 }
 
 /**
  * Check that the topic-level board id belongs to the room in the auth payload.
  * This prevents a board with a valid credential for its own room from claiming
- * another room. The `esp_<roomId>` alias keeps older boards working.
+ * another room. The `esp_<roomId>` alias is only a legacy fallback for rooms
+ * with no persisted custom esp_id.
  * @param {string} espId
  * @param {object} room
  * @returns {boolean}
@@ -50,7 +60,7 @@ function isEspIdForRoom(espId, room) {
   if (!room) return false;
   const id = String(espId || '');
   if (!id) return false;
-  if (room.esp_id && String(room.esp_id) === id) return true;
+  if (room.esp_id) return String(room.esp_id) === id;
   return id === `esp_${room._id}`;
 }
 

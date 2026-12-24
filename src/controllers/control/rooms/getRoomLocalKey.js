@@ -11,9 +11,10 @@ const { isEspIdForRoom } = require('../../../mqtt/handlers/espHandler');
 /**
  * Retrieve and decrypt a room's local key.
  *
- * Authorization is enforced by requireRoomAccess(PERMISSIONS.CREDENTIAL_ROTATE)
- * on the route. Responses are explicitly non-cacheable and never include the
- * stored ciphertext or encryption key.
+ * Authorization is enforced by requireRoomAccess(PERMISSIONS.DEVICE_CONTROL)
+ * on the route so residents keep local control while viewers remain excluded.
+ * Responses are explicitly non-cacheable and never include the stored
+ * ciphertext or encryption key.
  */
 exports.getRoomLocalKey = asyncHandler(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store, max-age=0');

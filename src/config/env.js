@@ -6,7 +6,7 @@
  */
 
 const logger = require('./logger');
-const { validateLocalKeyEnv, readLocalKeyConfig } = require('../utils/localKey');
+const { readLocalKeyConfig } = require('../utils/localKey');
 
 const REQUIRED_VARS = [
   'MONGODB_URI',
@@ -57,13 +57,16 @@ function validateEnv() {
     }
   }
 
-  // Local-key feature config is optional when disabled, but must be coherent
-  // when enabled. Missing key material is fatal; an invalid active key keeps
-  // reads available and disables writes until corrected.
-  errors.push(...validateLocalKeyEnv());
+  // Local-key feature config is optional when disabled. When enabled, missing
+  // or incoherent key material is a non-fatal warning: the API must still start
+  // so a deploy cannot take the service down. Local-key routes respond 503
+  // until the keyring is restored or provisioned correctly.
   const localKeyConfig = readLocalKeyConfig();
   if (localKeyConfig.enabled && localKeyConfig.errors.length > 0) {
     warnings.push(`Local-key configuration warning: ${localKeyConfig.errors.join('; ')}`);
+    if (!localKeyConfig.readable) {
+      warnings.push('Local-key routes are running degraded (503) because no usable encryption key is configured.');
+    }
   }
 
   // Output warnings

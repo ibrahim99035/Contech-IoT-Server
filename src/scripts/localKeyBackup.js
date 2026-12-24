@@ -129,9 +129,17 @@ function main() {
   throw new Error('Usage: localKeyBackup.js <backup|restore> [options]');
 }
 
-try {
-  main();
-} catch (error) {
-  console.error(`[local-key-backup] ${error.message}`);
-  process.exit(1);
+if (require.main === module) {
+  try {
+    main();
+  } catch (error) {
+    console.error(`[local-key-backup] ${error.message}`);
+    process.exit(1);
+  }
 }
+
+module.exports = {
+  encryptBackup,
+  decryptBackup,
+  FORMAT_VERSION
+};

@@ -21,6 +21,8 @@ const ALGORITHM = 'aes-256-gcm';
 const NONCE_LENGTH = 12;
 const TAG_LENGTH = 16;
 const KEY_LENGTH = 32;
+const CIPHERTEXT_LENGTH = 64;
+const ENVELOPE_LENGTH = 1 + NONCE_LENGTH + CIPHERTEXT_LENGTH + TAG_LENGTH;
 const LOCAL_KEY_PATTERN = /^[0-9a-f]{64}$/;
 const AAD_PREFIX = 'local-key:v1';
 
@@ -140,13 +142,14 @@ function readLocalKeyConfig() {
 /**
  * Startup validation hook used by config/env.js.
  *
- * Missing/unusable key material is fatal because no stored envelope can be
- * read. An invalid active key ID is intentionally non-fatal: the process can
- * start and serve reads, while writes fail with 503 until configuration is fixed.
+ * Returns configuration problems as diagnostic strings. The server treats
+ * these as non-fatal warnings: a missing keyring leaves the local-key routes
+ * degraded (503) instead of taking the whole API offline. An invalid active
+ * key ID also keeps reads available and disables writes until corrected.
  */
 function validateLocalKeyEnv() {
   const config = readLocalKeyConfig();
-  if (!config.enabled || config.readable) return [];
+  if (!config.enabled) return [];
   return config.errors;
 }
 
@@ -229,8 +232,11 @@ function decryptLocalKey({ envelope, roomId, deviceId }) {
 
   const config = assertLocalKeyReadable();
   const raw = Buffer.from(envelope, 'base64');
-  const minimumLength = 1 + NONCE_LENGTH + 1 + TAG_LENGTH;
-  if (raw.length < minimumLength || (raw.length - 1 - NONCE_LENGTH - TAG_LENGTH) % 2 !== 0) {
+  if (
+    raw.length !== ENVELOPE_LENGTH ||
+    raw.toString('base64') !== envelope ||
+    raw[0] < 1
+  ) {
     const error = new Error('Stored local key envelope is malformed.');
     error.code = 'LOCAL_KEY_DECRYPT_FAILED';
     throw error;
@@ -271,6 +277,8 @@ function decryptLocalKey({ envelope, roomId, deviceId }) {
 module.exports = {
   ALGORITHM,
   LOCAL_KEY_PATTERN,
+  ENVELOPE_LENGTH,
+  parseKeyMaterial,
   isLocalKeyEnabled,
   isValidLocalKey,
   readLocalKeyConfig,

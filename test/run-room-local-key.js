@@ -58,6 +58,9 @@ const {
   decryptLocalKey,
   validateLocalKeyEnv
 } = require('../src/utils/localKey');
+const { isEspIdForRoom, resolveRoomIdForEsp } = require('../src/mqtt/handlers/espHandler');
+const { buildBoardAcls } = require('../src/services/mqttProvisioning');
+const { espRoomMappings } = require('../src/mqtt/context');
 
 let passed = 0;
 let failed = 0;
@@ -90,6 +93,34 @@ async function check(name, method, path, body, token, expect, extraHeaders = {})
   const ok = Array.isArray(expect) ? expect.includes(response.statusCode) : response.statusCode === expect;
   record(name, ok, `-> ${response.statusCode}${ok ? '' : ` (expected ${expect})`}`);
   return response;
+}
+
+function parseEnvValues(text) {
+  const values = {};
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line);
+    if (!match) continue;
+    let value = match[2];
+    if (
+      value.length >= 2 &&
+      ((value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'")))
+    ) {
+      value = value.slice(1, -1);
+    }
+    values[match[1]] = value;
+  }
+  return values;
+}
+
+function cleanLocalKeyEnv() {
+  const env = { ...process.env };
+  delete env.LOCAL_KEY_ENABLED;
+  delete env.LOCAL_KEY_ENC_KEYS;
+  delete env.LOCAL_KEY_ENC_ACTIVE_KEY_ID;
+  delete env.LOCAL_KEY_BACKUP_PASSPHRASE;
+  delete env.LOCAL_KEY_CONFIG_DIR;
+  return env;
 }
 
 async function main() {
@@ -208,12 +239,36 @@ async function main() {
   process.env.LOCAL_KEY_ENC_ACTIVE_KEY_ID = '99';
   const degradedConfig = readLocalKeyConfig();
   record('invalid active key ID leaves readable keys available and blocks writes',
-    validateLocalKeyEnv().length === 0
+    validateLocalKeyEnv().length > 0
+      && validateLocalKeyEnv().some((error) => error.includes('LOCAL_KEY_ENC_ACTIVE_KEY_ID'))
       && degradedConfig.readable === true
       && degradedConfig.writable === false
       && degradedConfig.errors.some((error) => error.includes('LOCAL_KEY_ENC_ACTIVE_KEY_ID')),
     degradedConfig.errors.join('; '));
   process.env.LOCAL_KEY_ENC_ACTIVE_KEY_ID = savedActive;
+
+  const savedKeys = process.env.LOCAL_KEY_ENC_KEYS;
+  const missingConfigEnv = { ...process.env, LOCAL_KEY_ENABLED: 'true' };
+  delete missingConfigEnv.LOCAL_KEY_ENC_KEYS;
+  process.env.LOCAL_KEY_ENABLED = 'true';
+  delete process.env.LOCAL_KEY_ENC_KEYS;
+  const missingConfig = readLocalKeyConfig();
+  record('missing key material is reported but leaves startup validation non-fatal',
+    missingConfig.readable === false
+      && validateLocalKeyEnv().some((error) => error.includes('LOCAL_KEY_ENC_KEYS')),
+    missingConfig.errors.join('; '));
+  process.env.LOCAL_KEY_ENC_KEYS = savedKeys;
+  const startupProbe = execFileSync(process.execPath, [
+    '-e',
+    "const validateEnv = require('./src/config/env'); validateEnv(); console.log('startup-ok');"
+  ], {
+    cwd: path.join(__dirname, '..'),
+    env: missingConfigEnv,
+    encoding: 'utf8'
+  });
+  record('server env validation does not exit when local-key keyring is missing',
+    startupProbe.includes('startup-ok'),
+    startupProbe.trim());
 
   const envelope = encryptLocalKey({ lk: lk1, roomId, deviceId });
   record('encrypted envelope does not contain plaintext lk',
@@ -232,6 +287,16 @@ async function main() {
   tampered[tampered.length - 1] ^= 1;
   record('tampered envelope fails decryption',
     expectThrow(() => decryptLocalKey({ envelope: tampered.toString('base64'), roomId, deviceId }), 'LOCAL_KEY_DECRYPT_FAILED'));
+  const truncatedEnvelope = Buffer.from(envelope, 'base64').subarray(0, 92).toString('base64');
+  const extendedEnvelope = Buffer.concat([Buffer.from(envelope, 'base64'), Buffer.from([0])]).toString('base64');
+  const zeroKeyIdRaw = Buffer.from(envelope, 'base64');
+  zeroKeyIdRaw[0] = 0;
+  record('non-93-byte envelopes fail exact-length validation',
+    expectThrow(() => decryptLocalKey({ envelope: truncatedEnvelope, roomId, deviceId }), 'LOCAL_KEY_DECRYPT_FAILED')
+      && expectThrow(() => decryptLocalKey({ envelope: extendedEnvelope, roomId, deviceId }), 'LOCAL_KEY_DECRYPT_FAILED'));
+  record('non-canonical base64 and key ID 0 are rejected',
+    expectThrow(() => decryptLocalKey({ envelope: `${envelope}\n`, roomId, deviceId }), 'LOCAL_KEY_DECRYPT_FAILED')
+      && expectThrow(() => decryptLocalKey({ envelope: zeroKeyIdRaw.toString('base64'), roomId, deviceId }), 'LOCAL_KEY_DECRYPT_FAILED'));
 
   // Encrypted keyring backup and restore.
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'contech-local-key-'));
@@ -260,6 +325,132 @@ async function main() {
       && restoredText.includes(`LOCAL_KEY_ENC_ACTIVE_KEY_ID=${savedActive}`)
       && (fs.statSync(restoredFile).mode & 0o777) === 0o600);
   fs.rmSync(tmpDir, { recursive: true, force: true });
+
+  // Provisioning helper: validate, restore-or-create, never overwrite, backup.
+  const provisionScript = path.join(__dirname, '..', 'src', 'scripts', 'provisionLocalKeyKeyring.js');
+  const provisionTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'contech-local-key-provision-'));
+  const provisionEnvFile = path.join(provisionTmp, '.env');
+  const provisionBackupDir = path.join(provisionTmp, 'config');
+  fs.writeFileSync(provisionEnvFile, 'LOCAL_KEY_ENABLED=true\nOTHER_SETTING=keep\n', { mode: 0o600 });
+
+  let refusedWithoutGenerate = false;
+  let refusedMessage = '';
+  try {
+    execFileSync(process.execPath, [
+      provisionScript,
+      '--env-file', provisionEnvFile,
+      '--backup-dir', provisionBackupDir
+    ], { cwd: path.join(__dirname, '..'), env: cleanLocalKeyEnv(), encoding: 'utf8', stdio: 'pipe' });
+  } catch (error) {
+    refusedWithoutGenerate = true;
+    refusedMessage = `${error.stderr || ''}${error.stdout || ''}`;
+  }
+  record('keyring provisioning refuses to generate on a non-fresh host',
+    refusedWithoutGenerate
+      && refusedMessage.includes('restore')
+      && fs.readFileSync(provisionEnvFile, 'utf8').includes('OTHER_SETTING=keep'));
+
+  const generateOutput = execFileSync(process.execPath, [
+    provisionScript,
+    '--env-file', provisionEnvFile,
+    '--backup-dir', provisionBackupDir,
+    '--allow-generate'
+  ], { cwd: path.join(__dirname, '..'), env: cleanLocalKeyEnv(), encoding: 'utf8' });
+  const generatedEnvText = fs.readFileSync(provisionEnvFile, 'utf8');
+  const generatedEnv = parseEnvValues(generatedEnvText);
+  const generatedKeys = JSON.parse(generatedEnv.LOCAL_KEY_ENC_KEYS);
+  const generatedKey = generatedKeys['1'];
+  const generatedBackupPath = path.join(provisionBackupDir, 'keyring-backup.json');
+  const generatedPassphrasePath = path.join(provisionBackupDir, 'backup-passphrase.txt');
+  const generatedBackupText = fs.readFileSync(generatedBackupPath, 'utf8');
+  const generatedPassphrase = fs.readFileSync(generatedPassphrasePath, 'utf8').trim();
+  record('keyring provisioning creates a fresh keyring and preserves .env settings',
+    /^[0-9a-f]{64}$/.test(generatedKey || '')
+      && generatedEnv.LOCAL_KEY_ENC_ACTIVE_KEY_ID === '1'
+      && generatedEnv.OTHER_SETTING === 'keep'
+      && (fs.statSync(provisionEnvFile).mode & 0o777) === 0o600
+      && (fs.statSync(generatedBackupPath).mode & 0o777) === 0o600
+      && (fs.statSync(generatedPassphrasePath).mode & 0o777) === 0o600);
+  record('keyring provisioning never prints or stores plaintext secrets',
+    !generateOutput.includes(generatedKey)
+      && !generateOutput.includes(generatedPassphrase)
+      && !generatedBackupText.includes(generatedKey)
+      && !generatedBackupText.includes(generatedPassphrase));
+
+  const secondOutput = execFileSync(process.execPath, [
+    provisionScript,
+    '--env-file', provisionEnvFile,
+    '--backup-dir', provisionBackupDir
+  ], { cwd: path.join(__dirname, '..'), env: cleanLocalKeyEnv(), encoding: 'utf8' });
+  record('keyring provisioning is idempotent and does not overwrite existing keys or backup',
+    fs.readFileSync(provisionEnvFile, 'utf8') === generatedEnvText
+      && fs.readFileSync(generatedBackupPath, 'utf8') === generatedBackupText
+      && secondOutput.includes('present')
+      && secondOutput.includes('matches current keyring'));
+
+  const parkedPassphrasePath = `${generatedPassphrasePath}.parked`;
+  fs.renameSync(generatedPassphrasePath, parkedPassphrasePath);
+  let missingPassphraseRejected = false;
+  try {
+    execFileSync(process.execPath, [
+      provisionScript,
+      '--env-file', provisionEnvFile,
+      '--backup-dir', provisionBackupDir
+    ], { cwd: path.join(__dirname, '..'), env: cleanLocalKeyEnv(), encoding: 'utf8', stdio: 'pipe' });
+  } catch {
+    missingPassphraseRejected = true;
+  }
+  record('keyring provisioning refuses an existing backup when its passphrase is missing',
+    missingPassphraseRejected
+      && !fs.existsSync(generatedPassphrasePath)
+      && fs.readFileSync(generatedBackupPath, 'utf8') === generatedBackupText);
+  fs.renameSync(parkedPassphrasePath, generatedPassphrasePath);
+
+  const restoreEnvFile = path.join(provisionTmp, 'restore.env');
+  fs.writeFileSync(restoreEnvFile, 'LOCAL_KEY_ENABLED=true\n', { mode: 0o600 });
+  const restoreOutput = execFileSync(process.execPath, [
+    provisionScript,
+    '--env-file', restoreEnvFile,
+    '--backup-dir', provisionBackupDir
+  ], { cwd: path.join(__dirname, '..'), env: cleanLocalKeyEnv(), encoding: 'utf8' });
+  const restoredProvision = parseEnvValues(fs.readFileSync(restoreEnvFile, 'utf8'));
+  record('keyring provisioning restores a missing keyring from encrypted backup',
+    restoreOutput.includes('restored')
+      && restoredProvision.LOCAL_KEY_ENC_KEYS === generatedEnv.LOCAL_KEY_ENC_KEYS
+      && restoredProvision.LOCAL_KEY_ENC_ACTIVE_KEY_ID === '1');
+
+  const invalidEnvFile = path.join(provisionTmp, 'invalid.env');
+  const invalidEnvText = "LOCAL_KEY_ENABLED=true\nLOCAL_KEY_ENC_KEYS='{bad-json}'\nLOCAL_KEY_ENC_ACTIVE_KEY_ID=1\n";
+  fs.writeFileSync(invalidEnvFile, invalidEnvText, { mode: 0o600 });
+  let invalidRejected = false;
+  try {
+    execFileSync(process.execPath, [
+      provisionScript,
+      '--env-file', invalidEnvFile,
+      '--backup-dir', provisionBackupDir
+    ], { cwd: path.join(__dirname, '..'), env: cleanLocalKeyEnv(), encoding: 'utf8', stdio: 'pipe' });
+  } catch {
+    invalidRejected = true;
+  }
+  record('keyring provisioning rejects invalid existing keys without overwriting them',
+    invalidRejected && fs.readFileSync(invalidEnvFile, 'utf8') === invalidEnvText);
+
+  const provisionRestoreOut = path.join(provisionTmp, 'restored-from-provision-backup.env');
+  execFileSync(process.execPath, [
+    backupScript,
+    'restore',
+    '--in', generatedBackupPath,
+    '--out', provisionRestoreOut
+  ], {
+    cwd: path.join(__dirname, '..'),
+    env: { ...cleanLocalKeyEnv(), LOCAL_KEY_BACKUP_PASSPHRASE: generatedPassphrase },
+    encoding: 'utf8'
+  });
+  const decodedProvisionBackup = parseEnvValues(fs.readFileSync(provisionRestoreOut, 'utf8'));
+  record('provisioned keyring backup restores through the backup CLI',
+    decodedProvisionBackup.LOCAL_KEY_ENC_KEYS === generatedEnv.LOCAL_KEY_ENC_KEYS
+      && decodedProvisionBackup.LOCAL_KEY_ENC_ACTIVE_KEY_ID === '1');
+  fs.rmSync(provisionTmp, { recursive: true, force: true });
 
   // Auth and validation matrix for PUT.
   await check('PUT local-key rejects unauthenticated request', 'PUT',
@@ -344,6 +535,25 @@ async function main() {
   process.env.LOCAL_KEY_ENC_KEYS = savedKeysForMissing;
   process.env.LOCAL_KEY_ENC_ACTIVE_KEY_ID = savedActiveForDegraded;
 
+  // Missing keyring degrades local-key routes without taking down the API.
+  const savedActiveForMissing = process.env.LOCAL_KEY_ENC_ACTIVE_KEY_ID;
+  const savedKeysForUnconfigured = process.env.LOCAL_KEY_ENC_KEYS;
+  delete process.env.LOCAL_KEY_ENC_KEYS;
+  delete process.env.LOCAL_KEY_ENC_ACTIVE_KEY_ID;
+  const unconfiguredGet = await check('GET local-key returns 503 when no keyring is configured', 'GET',
+    `/api/rooms-handler/rooms/${roomId}/local-key`, null, creatorToken, 503);
+  record('unconfigured GET reports LOCAL_KEY_NOT_CONFIGURED',
+    Boolean(unconfiguredGet && unconfiguredGet.body)
+      && unconfiguredGet.body.code === 'LOCAL_KEY_NOT_CONFIGURED');
+  const unconfiguredPut = await check('PUT local-key returns 503 when no keyring is configured', 'PUT',
+    `/api/rooms-handler/rooms/${roomId}/local-key`,
+    { device_id: deviceId, lk: crypto.randomBytes(32).toString('hex'), expectedVersion: 1 }, creatorToken, 503);
+  record('unconfigured PUT reports LOCAL_KEY_NOT_CONFIGURED',
+    Boolean(unconfiguredPut && unconfiguredPut.body)
+      && unconfiguredPut.body.code === 'LOCAL_KEY_NOT_CONFIGURED');
+  process.env.LOCAL_KEY_ENC_KEYS = savedKeysForUnconfigured;
+  process.env.LOCAL_KEY_ENC_ACTIVE_KEY_ID = savedActiveForMissing;
+
   // GET behavior.
   const getCreator = await check('GET local-key succeeds for creator', 'GET',
     `/api/rooms-handler/rooms/${roomId}/local-key`, null, creatorToken, 200);
@@ -359,8 +569,11 @@ async function main() {
       && String(getCreator.headers['cache-control'] || '').includes('no-store')
       && String(getCreator.headers.pragma || '').includes('no-cache'),
     getCreator ? `cache=${getCreator.headers['cache-control']}` : 'no headers');
-  await check('GET local-key forbids resident room member', 'GET',
-    `/api/rooms-handler/rooms/${roomId}/local-key`, null, memberToken, 403);
+  const getMember = await check('GET local-key succeeds for resident room member', 'GET',
+    `/api/rooms-handler/rooms/${roomId}/local-key`, null, memberToken, 200);
+  record('resident receives decrypted lk while writes remain restricted',
+    Boolean(getMember && getMember.body && getMember.body.data)
+      && getMember.body.data.lk === lk1);
   await check('GET local-key forbids unit viewer', 'GET',
     `/api/rooms-handler/rooms/${roomId}/local-key`, null, viewerToken, 403);
   const getAdmin = await check('GET local-key succeeds for platform admin', 'GET',
@@ -462,7 +675,8 @@ async function main() {
 
   // Re-pair cleanup.
   const beforeRepair = await Room.findById(roomId);
-  beforeRepair.esp_id = `esp_${crypto.randomBytes(12).toString('hex')}`;
+  const customBoardId = `custom-board-${crypto.randomBytes(6).toString('hex')}`;
+  beforeRepair.esp_id = customBoardId;
   await beforeRepair.save();
   const afterRepair = await Room.findById(roomId);
   record('esp_id change clears local-key fields and bumps version',
@@ -474,6 +688,131 @@ async function main() {
     afterRepair ? `version=${afterRepair.localKeyVersion}, key=${afterRepair.localKey}` : 'missing');
   await check('GET returns 404 after re-pair cleared the key', 'GET',
     `/api/rooms-handler/rooms/${roomId}/local-key`, null, creatorToken, 404);
+
+  await check('PUT after re-pair rejects the legacy board alias',
+    'PUT', `/api/rooms-handler/rooms/${roomId}/local-key`,
+    { device_id: `esp_${roomId}`, lk: crypto.randomBytes(32).toString('hex'), expectedVersion: 0 }, creatorToken, 400);
+  await check('PUT after re-pair rejects a non-zero version while no key is stored',
+    'PUT', `/api/rooms-handler/rooms/${roomId}/local-key`,
+    { device_id: customBoardId, lk: crypto.randomBytes(32).toString('hex'), expectedVersion: 4 }, creatorToken, 409);
+  const postRepairLk = crypto.randomBytes(32).toString('hex');
+  const postRepairCreate = await check('PUT creates a key with expectedVersion 0 after re-pair succeeded',
+    'PUT', `/api/rooms-handler/rooms/${roomId}/local-key`,
+    { device_id: customBoardId, lk: postRepairLk, expectedVersion: 0 }, creatorToken, 200);
+  record('post-re-pair create advances the monotonic version',
+    Boolean(postRepairCreate && postRepairCreate.body && postRepairCreate.body.data)
+      && postRepairCreate.body.data.version === 5,
+    postRepairCreate && postRepairCreate.body ? JSON.stringify(postRepairCreate.body.data) : 'no body');
+  const postRepairGet = await check('GET returns the key recreated after re-pair', 'GET',
+    `/api/rooms-handler/rooms/${roomId}/local-key`, null, creatorToken, 200);
+  record('recreated key has the new board binding and version',
+    Boolean(postRepairGet && postRepairGet.body && postRepairGet.body.data)
+      && postRepairGet.body.data.lk === postRepairLk
+      && postRepairGet.body.data.device_id === customBoardId
+      && postRepairGet.body.data.version === 5);
+  await check('PUT rejects the stale pre-re-pair version',
+    'PUT', `/api/rooms-handler/rooms/${roomId}/local-key`,
+    { device_id: customBoardId, lk: crypto.randomBytes(32).toString('hex'), expectedVersion: 4 }, creatorToken, 409);
+
+  // Scoped board alias: only rooms with no custom persisted esp_id keep the
+  // esp_<roomId> alias for auth, resolution, and broker ACLs.
+  const customAliasRoom = await Room.create({
+    name: 'Custom Board Room',
+    type: 'other',
+    apartment: apartment._id,
+    creator: creator._id,
+    users: [creator._id],
+    esp_id: 'custom-persisted-board'
+  });
+  const legacyAliasRoom = await Room.create({
+    name: 'Legacy Alias Room',
+    type: 'other',
+    apartment: apartment._id,
+    creator: creator._id,
+    users: [creator._id]
+  });
+  await Room.collection.updateOne(
+    { _id: legacyAliasRoom._id },
+    { $unset: { esp_id: '' } }
+  );
+  const legacyRoomReloaded = await Room.findById(legacyAliasRoom._id);
+  const customRoomAlias = `esp_${customAliasRoom._id}`;
+  const legacyRoomAlias = `esp_${legacyAliasRoom._id}`;
+  espRoomMappings.delete(customRoomAlias);
+  espRoomMappings.delete(legacyRoomAlias);
+  const customResolvedAlias = await resolveRoomIdForEsp(customRoomAlias);
+  const customResolvedPersisted = await resolveRoomIdForEsp('custom-persisted-board');
+  const legacyResolvedAlias = await resolveRoomIdForEsp(legacyRoomAlias);
+  record('custom persisted esp_id rejects the legacy alias in binding and resolution',
+    !isEspIdForRoom(customRoomAlias, customAliasRoom)
+      && isEspIdForRoom('custom-persisted-board', customAliasRoom)
+      && customResolvedAlias === null
+      && customResolvedPersisted === String(customAliasRoom._id));
+  record('room without a persisted esp_id keeps legacy alias binding and resolution',
+    Boolean(legacyRoomReloaded)
+      && isEspIdForRoom(legacyRoomAlias, legacyRoomReloaded)
+      && legacyResolvedAlias === String(legacyRoomReloaded._id));
+  const customAcls = buildBoardAcls(String(customAliasRoom._id), 'custom-persisted-board');
+  const customAclTopics = new Set(customAcls.map((acl) => acl.topic));
+  record('custom board ACLs do not include the legacy alias topic',
+    customAclTopics.has('home-automation/esp/custom-persisted-board/#')
+      && !customAclTopics.has(`home-automation/esp/esp_${customAliasRoom._id}/#`));
+  const fallbackAcls = buildBoardAcls(String(legacyAliasRoom._id), undefined);
+  record('missing esp_id ACL fallback uses esp_<roomId>',
+    fallbackAcls.some((acl) => acl.topic === `home-automation/esp/${legacyRoomAlias}/#`));
+  await Room.deleteMany({ _id: { $in: [customAliasRoom._id, legacyAliasRoom._id] } });
+
+  // Query updates must mirror the save hook's local-key reset.
+  const hookRoom = await Room.create({
+    name: 'Query Hook Room',
+    type: 'other',
+    apartment: apartment._id,
+    creator: creator._id,
+    users: [creator._id]
+  });
+  await check('PUT local-key on query-hook room succeeds', 'PUT',
+    `/api/rooms-handler/rooms/${hookRoom._id}/local-key`,
+    { device_id: hookRoom.esp_id, lk: crypto.randomBytes(32).toString('hex'), expectedVersion: 0 }, creatorToken, 200);
+  const afterFindOneAndUpdate = await Room.findOneAndUpdate(
+    { _id: hookRoom._id },
+    { $set: { esp_id: 'custom-hook-one' } },
+    { new: true }
+  );
+  record('findOneAndUpdate re-pair clears key fields and bumps version once',
+    Boolean(afterFindOneAndUpdate)
+      && afterFindOneAndUpdate.localKey === undefined
+      && afterFindOneAndUpdate.localKeyDeviceId === undefined
+      && afterFindOneAndUpdate.localKeyVersion === 2,
+    afterFindOneAndUpdate ? `version=${afterFindOneAndUpdate.localKeyVersion}` : 'missing');
+  await check('PUT creates with expectedVersion 0 after query-update re-pair', 'PUT',
+    `/api/rooms-handler/rooms/${hookRoom._id}/local-key`,
+    { device_id: 'custom-hook-one', lk: crypto.randomBytes(32).toString('hex'), expectedVersion: 0 }, creatorToken, 200);
+  await Room.updateOne({ _id: hookRoom._id }, { $set: { esp_id: 'custom-hook-two' } });
+  const afterUpdateOne = await Room.findById(hookRoom._id);
+  record('updateOne re-pair clears key fields and bumps version',
+    Boolean(afterUpdateOne)
+      && afterUpdateOne.localKey === undefined
+      && afterUpdateOne.localKeyDeviceId === undefined
+      && afterUpdateOne.localKeyVersion === 4,
+    afterUpdateOne ? `version=${afterUpdateOne.localKeyVersion}` : 'missing');
+  const afterFindByIdAndUpdate = await Room.findByIdAndUpdate(
+    hookRoom._id,
+    { $set: { esp_id: 'custom-hook-three' } },
+    { new: true }
+  );
+  record('findByIdAndUpdate re-pair bumps version exactly once',
+    Boolean(afterFindByIdAndUpdate)
+      && afterFindByIdAndUpdate.localKey === undefined
+      && afterFindByIdAndUpdate.localKeyVersion === 5,
+    afterFindByIdAndUpdate ? `version=${afterFindByIdAndUpdate.localKeyVersion}` : 'missing');
+  await Room.updateMany({ _id: hookRoom._id }, { $set: { esp_id: 'custom-hook-four' } });
+  const afterUpdateMany = await Room.findById(hookRoom._id);
+  record('updateMany re-pair clears key fields and bumps version',
+    Boolean(afterUpdateMany)
+      && afterUpdateMany.localKey === undefined
+      && afterUpdateMany.localKeyVersion === 6,
+    afterUpdateMany ? `version=${afterUpdateMany.localKeyVersion}` : 'missing');
+  await Room.deleteOne({ _id: hookRoom._id });
 
   // Room deletion cleanup.
   await check('PUT local-key on second room succeeds', 'PUT',

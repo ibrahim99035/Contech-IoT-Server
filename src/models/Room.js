@@ -51,12 +51,47 @@ function isBcryptHash(value) {
   return typeof value === 'string' && BCRYPT_HASH_PATTERN.test(value);
 }
 
-// Hash any plaintext credential before saving. The explicit isBcryptHash check
-// keeps callers that already hold a hash from double-hashing it.
+const LOCAL_KEY_RESET_UNSET_FIELDS = [
+  'localKey',
+  'localKeyDeviceId',
+  'localKeyUpdatedBy'
+];
+
+function updateSetsEspId(update) {
+  if (!update || Array.isArray(update) || typeof update !== 'object') return false;
+  if (Object.prototype.hasOwnProperty.call(update, 'esp_id')) return true;
+  return Boolean(update.$set && Object.prototype.hasOwnProperty.call(update.$set, 'esp_id'));
+}
+
+function resetLocalKeyInUpdate(update) {
+  if (!update || Array.isArray(update)) return update;
+  const hasOperators = Object.keys(update).some((key) => key.startsWith('$'));
+  const normalized = hasOperators ? { ...update } : { $set: { ...update } };
+  const set = { ...(normalized.$set || {}) };
+  const unset = { ...(normalized.$unset || {}) };
+  const inc = { ...(normalized.$inc || {}) };
+
+  for (const field of LOCAL_KEY_RESET_UNSET_FIELDS) {
+    delete normalized[field];
+    delete set[field];
+    unset[field] = 1;
+  }
+  delete normalized.localKeyVersion;
+  delete set.localKeyVersion;
+  delete set.localKeyUpdatedAt;
+  set.localKeyUpdatedAt = new Date();
+  inc.localKeyVersion = Number(inc.localKeyVersion || 0) + 1;
+
+  normalized.$set = set;
+  normalized.$unset = unset;
+  normalized.$inc = inc;
+  return normalized;
+}
+
+// Re-pairing a room to a different board invalidates any key bound to the
+// old board. Bump the version so stale writes cannot overwrite the reset.
 roomSchema.pre('save', async function (next) {
   try {
-    // Re-pairing a room to a different board invalidates any key bound to the
-    // old board. Bump the version so stale writes cannot overwrite the reset.
     if (!this.isNew && this.isModified('esp_id')) {
       this.localKey = undefined;
       this.localKeyDeviceId = undefined;
@@ -73,6 +108,18 @@ roomSchema.pre('save', async function (next) {
   } catch (error) {
     next(error);
   }
+});
+
+// Query updates bypass document middleware. Mirror the re-pair cleanup for
+// updateOne/updateMany/findOneAndUpdate so an esp_id change cannot leave a key
+// bound to the previous board or leave the write version stale.
+roomSchema.pre(['updateOne', 'updateMany', 'findOneAndUpdate', 'findByIdAndUpdate'], function (next) {
+  if (this._localKeyResetApplied) return next();
+  const update = this.getUpdate();
+  if (!updateSetsEspId(update)) return next();
+  this._localKeyResetApplied = true;
+  this.setUpdate(resetLocalKeyInUpdate(update));
+  next();
 });
 
 // Assign esp_id before the insert. Doing this in post('save') left a window where

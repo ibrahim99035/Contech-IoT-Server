@@ -225,7 +225,7 @@ router.put('/rooms/remove-user/:roomId', protect, requireRoomAccess(PERMISSIONS.
 router.put('/rooms/exit-room/:roomId', protect, exitRoom);
 router.put('/rooms/:roomId/update-password', protect, requireRoomAccess(PERMISSIONS.CREDENTIAL_ROTATE), updateRoomPassword);
 router.put('/rooms/:roomId/local-key', protect, requireRoomAccess(PERMISSIONS.CREDENTIAL_ROTATE), localKeyWriteLimiter, setRoomLocalKey);
-router.get('/rooms/:roomId/local-key', protect, requireRoomAccess(PERMISSIONS.CREDENTIAL_ROTATE), localKeyReadLimiter, getRoomLocalKey);
+router.get('/rooms/:roomId/local-key', protect, requireRoomAccess(PERMISSIONS.DEVICE_CONTROL), localKeyReadLimiter, getRoomLocalKey);
 router.post('/rooms/:roomId/rotate-credentials', protect, requireRoomAccess(PERMISSIONS.CREDENTIAL_ROTATE), rotateCredentials);
 
 module.exports = router;

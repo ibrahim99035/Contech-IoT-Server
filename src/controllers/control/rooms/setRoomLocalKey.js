@@ -13,8 +13,9 @@ const { isEspIdForRoom } = require('../../../mqtt/handlers/espHandler');
  * Save an encrypted local key for a room, bound to its board identity.
  *
  * Authorization is enforced by requireRoomAccess(PERMISSIONS.CREDENTIAL_ROTATE)
- * on the route. The update is conditional on expectedVersion so concurrent
- * writers cannot silently overwrite one another.
+ * on the route. The update is conditional on expectedVersion and the board
+ * identity so concurrent writers or a re-pair cannot silently overwrite one
+ * another.
  */
 exports.setRoomLocalKey = asyncHandler(async (req, res) => {
   const { roomId } = req.params;
@@ -101,12 +102,36 @@ exports.setRoomLocalKey = asyncHandler(async (req, res) => {
     });
   }
 
+  // expectedVersion 0 creates a key only when the room currently has none. A
+  // re-pair clears localKey while keeping localKeyVersion monotonic, so the
+  // absence check lets a fresh client recreate with expectedVersion 0 without
+  // letting a stale writer overwrite an existing key. Non-zero versions only
+  // update an existing key at the exact version. The board filter keeps a
+  // concurrent re-pair from leaving a key bound to the previous board.
   const versionFilter = expectedVersion === 0
-    ? { $or: [{ localKeyVersion: 0 }, { localKeyVersion: { $exists: false } }, { localKeyVersion: null }] }
-    : { localKeyVersion: expectedVersion };
+    ? {
+        $or: [
+          { localKey: { $exists: false } },
+          { localKey: null },
+          { localKey: '' }
+        ]
+      }
+    : {
+        localKey: { $exists: true, $nin: [null, ''] },
+        localKeyVersion: expectedVersion
+      };
+  const boardFilter = room.esp_id
+    ? { esp_id: String(room.esp_id) }
+    : {
+        $or: [
+          { esp_id: { $exists: false } },
+          { esp_id: null },
+          { esp_id: '' }
+        ]
+      };
 
   const updated = await Room.findOneAndUpdate(
-    { _id: room._id, ...versionFilter },
+    { _id: room._id, $and: [versionFilter, boardFilter] },
     {
       $set: {
         localKey: envelope,
