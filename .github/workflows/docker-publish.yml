@@ -1,15 +1,15 @@
 name: Publish Docker Image
 
 # Builds the app image and publishes it to GitHub Container Registry (GHCR).
-# Publishes on:
-#   - every push to `main` / `updates`  -> tags: latest, <ref-name>, sha-<short-sha>
-#   - every tag (vX.Y.Z)                -> additionally tags semver, e.g. 1.2.3, 1.2, 1, latest
-#   - manual dispatch
+# Publishes only after the CI workflow succeeds for a push to main/updates.
+# Manual dispatch is also supported. Every published image is tagged with
+# sha-<full commit SHA> so deployment can pin the exact tested commit.
 
 on:
-  push:
+  workflow_run:
+    workflows: [ 'CI' ]
+    types: [ completed ]
     branches: [ main, updates ]
-    tags: [ 'v*' ]
   workflow_dispatch:
 
 env:
@@ -22,10 +22,13 @@ jobs:
     permissions:
       contents: read
       packages: write
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push') }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -34,9 +37,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/.buildx-cache
-          key: buildx-${{ github.ref_name }}-${{ github.sha }}
+          key: buildx-${{ github.event.workflow_run.head_sha || github.sha }}
           restore-keys: |
-            buildx-${{ github.ref_name }}-
             buildx-main-
 
       - name: Log in to GHCR
@@ -52,12 +54,8 @@ jobs:
         with:
           images: ${{ env.IMAGE_NAME }}
           tags: |
-            type=ref,event=branch
-            type=sha,prefix=sha-
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=sha-${{ github.event.workflow_run.head_sha || github.sha }}
+            type=raw,value=latest,enable=${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.head_branch == 'main' }}
 
       - name: Build and push image
         uses: docker/build-push-action@v6

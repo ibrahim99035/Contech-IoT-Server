@@ -4,11 +4,13 @@
  * The room's local key is supplied as 64 lowercase hex characters (32 bytes)
  * and stored encrypted with AES-256-GCM. The stored envelope is:
  *
- *   base64([encryptionKeyId:1][nonce:12][ciphertext:32][tag:16])
+ *   base64([encryptionKeyId:1][nonce:12][ciphertext:64][tag:16])
  *
- * AAD binds the key to the server-owned room ID and the board identity, so a
- * copied envelope cannot be replayed for another room or board. Configuration
- * is read at call time so a disabled feature never crashes module loading.
+ * The ciphertext is 64 bytes because the 64-character hex string is encrypted
+ * as UTF-8. AAD binds the key to the server-owned room ID and the board
+ * identity, so a copied envelope cannot be replayed for another room or board.
+ * Configuration is read at call time so a disabled feature never crashes
+ * module loading.
  */
 
 'use strict';
@@ -41,12 +43,19 @@ function parseKeyMaterial(value) {
 
 /**
  * Read and validate the current local-key configuration without throwing.
- * @returns {{enabled:boolean, configured:boolean, errors:string[], keys:Map<number,Buffer>, activeKeyId:number|null}}
+ *
+ * Reads only need at least one usable key so an invalid active-key setting
+ * cannot take existing decryptable keys offline. Writes additionally require
+ * a valid active key ID present in the key map.
+ *
+ * @returns {{enabled:boolean, readable:boolean, writable:boolean, configured:boolean, errors:string[], keys:Map<number,Buffer>, activeKeyId:number|null}}
  */
 function readLocalKeyConfig() {
   if (!isLocalKeyEnabled()) {
     return {
       enabled: false,
+      readable: false,
+      writable: false,
       configured: false,
       errors: [],
       keys: new Map(),
@@ -112,27 +121,39 @@ function readLocalKeyConfig() {
     errors.push('LOCAL_KEY_ENC_KEYS must contain at least one encryption key');
   }
 
+  const readable = keys.size > 0;
+  const writable = readable &&
+    activeKeyId !== null &&
+    keys.has(activeKeyId);
+
   return {
     enabled: true,
-    configured: errors.length === 0,
+    readable,
+    writable,
+    configured: readable && writable,
     errors,
     keys,
-    activeKeyId: errors.length === 0 ? activeKeyId : null
+    activeKeyId: writable ? activeKeyId : null
   };
 }
 
 /**
- * Startup validation hook used by config/env.js. Returns human-readable errors
- * and never throws or mutates the environment.
+ * Startup validation hook used by config/env.js.
+ *
+ * Missing/unusable key material is fatal because no stored envelope can be
+ * read. An invalid active key ID is intentionally non-fatal: the process can
+ * start and serve reads, while writes fail with 503 until configuration is fixed.
  */
 function validateLocalKeyEnv() {
-  return readLocalKeyConfig().errors;
+  const config = readLocalKeyConfig();
+  if (!config.enabled || config.readable) return [];
+  return config.errors;
 }
 
 /**
- * Return configuration for encryption/decryption or throw a 503-ready error.
+ * Return readable key configuration or throw a 503-ready error.
  */
-function assertLocalKeyConfigured() {
+function assertLocalKeyReadable() {
   const config = readLocalKeyConfig();
   if (!config.enabled) {
     const error = new Error('Local key feature is not enabled.');
@@ -140,7 +161,21 @@ function assertLocalKeyConfigured() {
     error.statusCode = 503;
     throw error;
   }
-  if (!config.configured) {
+  if (!config.readable) {
+    const error = new Error('Local key encryption is not configured.');
+    error.code = 'LOCAL_KEY_NOT_CONFIGURED';
+    error.statusCode = 503;
+    throw error;
+  }
+  return config;
+}
+
+/**
+ * Return writable key configuration or throw a 503-ready error.
+ */
+function assertLocalKeyConfigured() {
+  const config = assertLocalKeyReadable();
+  if (!config.writable) {
     const error = new Error('Local key encryption is not configured.');
     error.code = 'LOCAL_KEY_NOT_CONFIGURED';
     error.statusCode = 503;
@@ -192,7 +227,7 @@ function decryptLocalKey({ envelope, roomId, deviceId }) {
     throw error;
   }
 
-  const config = assertLocalKeyConfigured();
+  const config = assertLocalKeyReadable();
   const raw = Buffer.from(envelope, 'base64');
   const minimumLength = 1 + NONCE_LENGTH + 1 + TAG_LENGTH;
   if (raw.length < minimumLength || (raw.length - 1 - NONCE_LENGTH - TAG_LENGTH) % 2 !== 0) {
@@ -204,8 +239,9 @@ function decryptLocalKey({ envelope, roomId, deviceId }) {
   const keyId = raw[0];
   const key = config.keys.get(keyId);
   if (!key) {
-    const error = new Error('Stored local key uses an unavailable encryption key.');
+    const error = new Error('Encryption key for the stored local key is unavailable.');
     error.code = 'LOCAL_KEY_KEY_UNAVAILABLE';
+    error.statusCode = 503;
     throw error;
   }
 
@@ -239,6 +275,7 @@ module.exports = {
   isValidLocalKey,
   readLocalKeyConfig,
   validateLocalKeyEnv,
+  assertLocalKeyReadable,
   assertLocalKeyConfigured,
   encryptLocalKey,
   decryptLocalKey

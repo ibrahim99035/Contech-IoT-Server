@@ -4,9 +4,9 @@
 **Server source of truth:** `docs/LOCAL_KEY_BACKUP.md`, `docs/INSTINCT_MESSAGE.md`, `docs/MQTT-Docs.md`  
 **Document version:** 2.0 · 2026-12-24
 
-> **Read this first.** The old `offline_id` contract is removed. Firmware must
-> not expect `offline_id` in configuration payloads. Room authentication still
-> uses the field name `roomPassword` on the wire.
+> **Read this first.** Room authentication uses the field name
+> `roomPassword` on the wire. Local-key material is not part of the board
+> configuration payload.
 
 ## 1. Credential model
 
@@ -16,7 +16,7 @@
 | MQTT username | App configuration `mqtt_user` | Board-specific string | Per-board MQTT connection |
 | MQTT password | App configuration `mqtt_pass` | 32 characters | Per-board MQTT connection |
 | Shared MQTT account | Existing firmware configuration | Existing | Fallback only when per-board credentials are absent |
-| Local key | Server `GET /api/rooms-handler/rooms/:roomId/local-key` | 64 lowercase hex (`lk`) | App-side encrypted backup value; not part of the legacy board config payload |
+| Local key | App-side value managed through the local-key endpoints | 64 lowercase hex (`lk`) | Not part of the board configuration payload |
 
 Treat all values as opaque strings. Do not trim, hash, encode, or transform
 them. Persist only the values the firmware needs for board authentication and
@@ -39,7 +39,6 @@ Rules:
 
 - Apply only present, non-empty fields.
 - Do not erase an existing stored value because a field is absent.
-- Do not accept `offline_id`; the server retired that contract.
 - If per-board MQTT credentials are present, use them. If absent, keep the
   shared-account fallback.
 - Write changed values to NVS and commit before reconnecting.
@@ -60,8 +59,8 @@ Rules:
 The board continues to authenticate with the room secret as `roomPassword`.
 Existing topics, presence/LWT behavior, and ACL rules are unchanged. Room
 re-pairing clears the server-side local key and binds future keys to the new
-board identity; firmware should not store or transmit a local key unless a
-future app flow explicitly sends one for its own use.
+board identity. Local-key material is managed by the app; firmware does not
+store or transmit it.
 
 ## 5. Security requirements
 
@@ -79,13 +78,11 @@ future app flow explicitly sends one for its own use.
 | Configuration with only `pwd` | Persist room secret; keep existing MQTT credentials |
 | Configuration with only MQTT pair | Persist pair; reconnect MQTT; keep existing room secret |
 | Configuration omits a field | Keep the previously stored value |
-| Configuration includes `offline_id` | Ignore; retired contract |
 | Rotation invalidates old MQTT password | Reconnect with new pair immediately |
 | Invalid single-sided MQTT pair | Report configuration error; do not partially apply |
 
 ## 7. Acceptance checklist
 
-- [ ] Firmware no longer reads or stores `offline_id`.
 - [ ] Firmware persists present `pwd`, `mqtt_user`, and `mqtt_pass` safely.
 - [ ] Firmware reconnects promptly after MQTT rotation.
 - [ ] Firmware sends room secret as `roomPassword` in the auth payload.

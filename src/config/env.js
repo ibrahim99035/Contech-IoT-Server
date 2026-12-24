@@ -6,7 +6,7 @@
  */
 
 const logger = require('./logger');
-const { validateLocalKeyEnv } = require('../utils/localKey');
+const { validateLocalKeyEnv, readLocalKeyConfig } = require('../utils/localKey');
 
 const REQUIRED_VARS = [
   'MONGODB_URI',
@@ -58,8 +58,13 @@ function validateEnv() {
   }
 
   // Local-key feature config is optional when disabled, but must be coherent
-  // when enabled. Validation reads the environment at startup only.
+  // when enabled. Missing key material is fatal; an invalid active key keeps
+  // reads available and disables writes until corrected.
   errors.push(...validateLocalKeyEnv());
+  const localKeyConfig = readLocalKeyConfig();
+  if (localKeyConfig.enabled && localKeyConfig.errors.length > 0) {
+    warnings.push(`Local-key configuration warning: ${localKeyConfig.errors.join('; ')}`);
+  }
 
   // Output warnings
   if (warnings.length > 0) {

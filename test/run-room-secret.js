@@ -206,11 +206,10 @@ async function main() {
   const legacyMatches = legacyStored ? await legacyStored.matchRoomPassword('LegacyPass123!') : false;
 
   const legacyBoardConfig = legacyData && legacyData.boardConfig;
-  record('legacy response has no rotated credentials or retired offline_id',
+  record('legacy response has no rotated credentials',
     Boolean(legacyData)
       && (legacyBoardConfig === undefined
-        || (legacyBoardConfig.offline_id === undefined
-          && legacyBoardConfig.pwd === undefined
+        || (legacyBoardConfig.pwd === undefined
           && legacyBoardConfig.mqtt_user === undefined
           && legacyBoardConfig.mqtt_pass === undefined)),
     legacyData ? `boardConfig=${JSON.stringify(legacyBoardConfig)}` : 'no data');

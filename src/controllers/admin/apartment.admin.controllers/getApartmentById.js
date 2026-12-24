@@ -266,12 +266,17 @@ const getApartmentById = async (req, res) => {
     analysis.averageDevicesPerRoom = Number(analysis.averageDevicesPerRoom.toFixed(2));
 
     // This endpoint uses .lean(), so the Room toJSON transform does not run.
-    // Strip credential hashes explicitly before returning the apartment.
+    // Strip credential hashes and local-key storage explicitly before returning.
     if (Array.isArray(apartment.rooms)) {
       for (const room of apartment.rooms) {
         delete room.roomPassword;
         delete room.roomSecretHash;
         delete room.mqttProvisioningError;
+        delete room.localKey;
+        delete room.localKeyDeviceId;
+        delete room.localKeyVersion;
+        delete room.localKeyUpdatedAt;
+        delete room.localKeyUpdatedBy;
         if (Array.isArray(room.devices)) {
           for (const device of room.devices) {
             delete device.componentNumber;

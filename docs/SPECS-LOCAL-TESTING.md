@@ -113,7 +113,7 @@ Created directly via MongoDB on production server (bypasses API role restriction
 | GET | `/rooms/apartment/:apartmentId` | Yes | Rooms by apartment |
 | GET | `/rooms/user/get-all` | Yes | Rooms by user |
 | PUT | `/rooms/:roomId/local-key` | Yes | `CREDENTIAL_ROTATE`; body `{ device_id, lk, expectedVersion }`; encrypted AES-256-GCM, atomic version check |
-| GET | `/rooms/:roomId/local-key` | Yes | `UNIT_READ`; returns `{ roomId, device_id, lk, version }`; `no-store`; board-bound |
+| GET | `/rooms/:roomId/local-key` | Yes | `CREDENTIAL_ROTATE`; returns `{ roomId, device_id, lk, version }`; `no-store`; board-bound |
 | PUT | `/rooms/:id/update-name` | Yes | Body: `{ name }` |
 | PUT | `/rooms/:id/update-password` | Yes | Legacy path; body: `{ newPassword }` |
 | POST | `/rooms/:roomId/rotate-credentials` | Yes | Creator-only; body: `{ scope: "room" \| "mqtt" \| "all" }` |

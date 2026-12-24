@@ -3,7 +3,7 @@ const asyncHandler = require('express-async-handler');
 const Room = require('../../../models/Room');
 const logger = require('../../../config/logger');
 const {
-  assertLocalKeyConfigured,
+  assertLocalKeyReadable,
   decryptLocalKey
 } = require('../../../utils/localKey');
 const { isEspIdForRoom } = require('../../../mqtt/handlers/espHandler');
@@ -11,9 +11,9 @@ const { isEspIdForRoom } = require('../../../mqtt/handlers/espHandler');
 /**
  * Retrieve and decrypt a room's local key.
  *
- * Authorization is enforced by requireRoomAccess(PERMISSIONS.UNIT_READ) on the
- * route. Responses are explicitly non-cacheable and never include the stored
- * ciphertext or encryption key.
+ * Authorization is enforced by requireRoomAccess(PERMISSIONS.CREDENTIAL_ROTATE)
+ * on the route. Responses are explicitly non-cacheable and never include the
+ * stored ciphertext or encryption key.
  */
 exports.getRoomLocalKey = asyncHandler(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store, max-age=0');
@@ -29,7 +29,7 @@ exports.getRoomLocalKey = asyncHandler(async (req, res) => {
   }
 
   try {
-    assertLocalKeyConfigured();
+    assertLocalKeyReadable();
   } catch (error) {
     return res.status(error.statusCode || 503).json({
       success: false,
@@ -81,14 +81,17 @@ exports.getRoomLocalKey = asyncHandler(async (req, res) => {
       }
     });
   } catch (error) {
+    const statusCode = error.statusCode || 500;
     logger.error('Failed to decrypt room local key', {
       roomId: String(room._id),
       code: error.code || 'LOCAL_KEY_DECRYPT_FAILED'
     });
-    return res.status(500).json({
+    return res.status(statusCode).json({
       success: false,
-      message: 'Could not decrypt the stored local key.',
-      code: 'LOCAL_KEY_DECRYPT_FAILED'
+      message: error.statusCode
+        ? error.message
+        : 'Could not decrypt the stored local key.',
+      code: error.code || 'LOCAL_KEY_DECRYPT_FAILED'
     });
   }
 });

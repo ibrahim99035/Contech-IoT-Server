@@ -4,9 +4,8 @@
 **Source of truth:** `docs/LOCAL_KEY_BACKUP.md`, `docs/INSTINCT_MESSAGE.md`  
 **Version:** 2.0 · 2026-12-24
 
-> The old `offlineId` / `offline_id` contract is removed. Local key material is
-> available only from the dedicated local-key endpoints, never from room lists,
-> create, rotate, or WebSocket payloads.
+> Local key material is available only from the dedicated local-key endpoints,
+> never from room lists, create, rotate, or WebSocket payloads.
 
 ## 1. Local-key contract
 
@@ -45,7 +44,7 @@ GET /api/rooms-handler/rooms/:roomId/local-key
 Authorization: Bearer <token>
 ```
 
-Requires `UNIT_READ`. Success returns:
+Requires `CREDENTIAL_ROTATE` (room owner/manager or platform admin). Success returns:
 
 ```json
 {
@@ -72,7 +71,7 @@ in secure app storage; never log it.
 | `404` | Room inaccessible or no stored key | Refresh room state |
 | `409` | Version conflict or board mismatch | Reload state; do not overwrite blind |
 | `429` | Local-key rate limit | Back off and retry later |
-| `503` | Local-key feature disabled/unconfigured | Treat as unavailable |
+| `503` | Local-key feature disabled/unconfigured/key unavailable | Treat as unavailable |
 
 Room field names remain `espId` / `esp_id`; board authentication still sends
 the room secret as `roomPassword` on the wire. Rotating the room secret or MQTT
@@ -82,7 +81,8 @@ clears the local key and increments its version.
 ## 3. Acceptance checklist
 
 - [ ] App reads `lk` only from `GET /local-key`, never from room lists or sockets.
+- [ ] App treats `403` as permission denied and never caches/retries the key from an unauthorized response.
+- [ ] Authorized callers rotate a disclosed key by saving a new `lk` with the current `expectedVersion`.
 - [ ] App uses `expectedVersion` and handles `409` without blind overwrite.
 - [ ] App never logs `lk`, `pwd`, or `mqtt_pass`, and never puts secrets in URLs.
 - [ ] App forwards one-time `pwd`, `mqtt_user`, `mqtt_pass` only when present.
-- [ ] App no longer reads the retired `offlineId` or `offline_id` fields.

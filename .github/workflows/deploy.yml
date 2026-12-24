@@ -1,8 +1,8 @@
 name: Deploy to VPS (main -> production)
 
 # Deploys the published GHCR image to the production VPS.
-# Triggers AFTER a successful Publish, only from the main branch,
-# plus manual dispatch. The VPS checkout is /opt/contech-smart-home-app.
+# Triggers AFTER a successful Publish workflow, only for main, plus manual
+# dispatch. The VPS checkout and image are pinned to the exact tested SHA.
 
 on:
   workflow_run:
@@ -16,11 +16,13 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     environment: VPS_Secrets
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main') }}
 
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
+      with:
+        ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
     - name: Setup SSH
       run: |
@@ -33,12 +35,14 @@ jobs:
 
     - name: Deploy to server
       run: |
-        ssh -i "$SSH_KEY" ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} << 'EOF'
+        ssh -i "$SSH_KEY" ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} "DEPLOY_SHA='${{ github.event.workflow_run.head_sha || github.sha }}' bash -s" << 'EOF'
           set -e
+          test -n "$DEPLOY_SHA"
           cd /opt/contech-smart-home-app
           git fetch origin --quiet
-          git checkout -f main
-          git reset --hard origin/main
+          git checkout -f "$DEPLOY_SHA"
+          git reset --hard "$DEPLOY_SHA"
+          export CONTECH_IMAGE="ghcr.io/ibrahim99035/contech-iot-server:sha-${DEPLOY_SHA}"
           COMPOSE="docker-compose"
           docker compose version >/dev/null 2>&1 && COMPOSE="docker compose"
           echo "[1/6] Provisioning untracked runtime secrets..."
@@ -49,13 +53,14 @@ jobs:
           $COMPOSE build mqtt-broker
           echo "[3/6] Tearing down stale stack (volumes preserved)..."
           $COMPOSE down -t 5 || echo "no compose project to tear down"
-          echo "[4/6] Pulling published GHCR image..."
-          if $COMPOSE pull api 2>&1; then
-            echo "[5/6] Published image pulled - starting full stack..."
+          echo "[4/6] Pulling published GHCR image ($CONTECH_IMAGE)..."
+          if $COMPOSE pull api; then
+            echo "[5/6] Published image pulled - starting full stack with pinned image..."
             $COMPOSE up -d
           else
-            echo "[5/6] Pull failed - building api locally..."
-            $COMPOSE up -d --build
+            echo "[5/6] Pull failed - building pinned commit locally as $CONTECH_IMAGE..."
+            $COMPOSE build api
+            $COMPOSE up -d
           fi
           echo "[6/6] Waiting for the api to become healthy..."
           HEALTHY=0
@@ -70,6 +75,8 @@ jobs:
             docker logs contech-api --tail 100
             exit 1
           fi
+          echo "Deployed commit: $(git rev-parse HEAD)"
+          echo "Running image: $(docker inspect contech-api --format '{{.Config.Image}}')"
           echo "Readiness check (host)..."
           curl -f http://localhost:5000/health/ready
           echo "Gateway check (subscription plans)..."

@@ -288,7 +288,7 @@ Authorization: Bearer <jwt_token>
 | GET | `/by-user` | Get all rooms for the current user | — |
 | GET | `/get-room-by-id/:id` | Get a specific room | — |
 | PUT | `/:roomId/local-key` | Save encrypted board-bound local key (`CREDENTIAL_ROTATE`) | `{ device_id, lk, expectedVersion }` |
-| GET | `/:roomId/local-key` | Get decrypted local key (`UNIT_READ`; `no-store`; board-bound) | — |
+| GET | `/:roomId/local-key` | Get decrypted local key (`CREDENTIAL_ROTATE`; `no-store`; board-bound) | — |
 | PUT | `/update-name/:id` | Update room name | `{ name }` |
 | PUT | `/update-password/:id` | Legacy room-password update | `{ newPassword }` |
 | POST | `/:roomId/rotate-credentials` | Creator-only rotation of room/MQTT credentials | `{ scope: "room" \| "mqtt" \| "all" }` |
