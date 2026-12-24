@@ -283,11 +283,12 @@ Authorization: Bearer <jwt_token>
 
 | Method | Endpoint | Description | Body |
 |---|---|---|---|
-| POST | `/create` | Create a new room; returns `data.room.offlineId` and `data.boardConfig.offline_id`; credentials are one-time when present | `{ name, apartment, roomPassword?, type? }` |
+| POST | `/create` | Create a new room; returns optional one-time credentials in `data.boardConfig` when enabled; no local-key material | `{ name, apartment, roomPassword?, type? }` |
 | GET | `/by-apartment/:apartmentId` | Get all rooms in an apartment | — |
 | GET | `/by-user` | Get all rooms for the current user | — |
 | GET | `/get-room-by-id/:id` | Get a specific room | — |
-| GET | `/:roomId/offline-id` | Get the stable offline room ID (any user with room access) | — |
+| PUT | `/:roomId/local-key` | Save encrypted board-bound local key (`CREDENTIAL_ROTATE`) | `{ device_id, lk, expectedVersion }` |
+| GET | `/:roomId/local-key` | Get decrypted local key (`UNIT_READ`; `no-store`; board-bound) | — |
 | PUT | `/update-name/:id` | Update room name | `{ name }` |
 | PUT | `/update-password/:id` | Legacy room-password update | `{ newPassword }` |
 | POST | `/:roomId/rotate-credentials` | Creator-only rotation of room/MQTT credentials | `{ scope: "room" \| "mqtt" \| "all" }` |

@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const rateLimit = require('express-rate-limit');
 
 const { createRoom } = require('../controllers/control/rooms/createRoom');
 const { updateRoomName } = require('../controllers/control/rooms/updateRoomName');
@@ -12,7 +13,8 @@ const { removeUsersFromRoom } = require('../controllers/control/rooms/removeUser
 const { exitRoom } = require('../controllers/control/rooms/exitRoom');
 const { updateRoomPassword } = require('../controllers/control/rooms/updateRoomPassword'); // Import the new controller
 const { rotateCredentials } = require('../controllers/control/rooms/rotateCredentials');
-const { getRoomOfflineId } = require('../controllers/control/rooms/getRoomOfflineId');
+const { setRoomLocalKey } = require('../controllers/control/rooms/setRoomLocalKey');
+const { getRoomLocalKey } = require('../controllers/control/rooms/getRoomLocalKey');
 
 // Middleware for authentication (Ensures user is authenticated)
 const { protect } = require('../middleware/authMiddleware');
@@ -23,6 +25,21 @@ const {
 const { PERMISSIONS } = require('../services/accessService');
 
 const { checkRoomLimits } = require('../middleware/checkSubscriptionLimits');
+
+const localKeyLimit = Number(process.env.LOCAL_KEY_RATE_LIMIT_MAX) || 60;
+const localKeyRateLimitOptions = {
+  windowMs: 15 * 60 * 1000,
+  limit: localKeyLimit,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many local-key requests. Try again later.',
+    code: 'RATE_LIMITED'
+  }
+};
+const localKeyWriteLimiter = rateLimit(localKeyRateLimitOptions);
+const localKeyReadLimiter = rateLimit(localKeyRateLimitOptions);
 
 // Routes Definitions
 
@@ -207,7 +224,8 @@ router.get('/rooms/get-users/:roomId', protect, requireRoomAccess(PERMISSIONS.UN
 router.put('/rooms/remove-user/:roomId', protect, requireRoomAccess(PERMISSIONS.RESIDENT_MANAGE), removeUsersFromRoom);
 router.put('/rooms/exit-room/:roomId', protect, exitRoom);
 router.put('/rooms/:roomId/update-password', protect, requireRoomAccess(PERMISSIONS.CREDENTIAL_ROTATE), updateRoomPassword);
-router.get('/rooms/:roomId/offline-id', protect, requireRoomAccess(PERMISSIONS.UNIT_READ), getRoomOfflineId);
+router.put('/rooms/:roomId/local-key', protect, requireRoomAccess(PERMISSIONS.CREDENTIAL_ROTATE), localKeyWriteLimiter, setRoomLocalKey);
+router.get('/rooms/:roomId/local-key', protect, requireRoomAccess(PERMISSIONS.UNIT_READ), localKeyReadLimiter, getRoomLocalKey);
 router.post('/rooms/:roomId/rotate-credentials', protect, requireRoomAccess(PERMISSIONS.CREDENTIAL_ROTATE), rotateCredentials);
 
 module.exports = router;

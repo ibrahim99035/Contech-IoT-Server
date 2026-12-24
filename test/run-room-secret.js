@@ -205,21 +205,19 @@ async function main() {
   const legacyStored = legacyRoom ? await Room.findById(legacyRoom._id) : null;
   const legacyMatches = legacyStored ? await legacyStored.matchRoomPassword('LegacyPass123!') : false;
 
-  record('legacy response has offline_id but no rotated credentials',
-    Boolean(legacyData) && Boolean(legacyData.boardConfig)
-      && typeof legacyData.boardConfig.offline_id === 'string'
-      && legacyData.boardConfig.offline_id.length === 32
-      && legacyData.boardConfig.pwd === undefined
-      && legacyData.boardConfig.mqtt_user === undefined
-      && legacyData.boardConfig.mqtt_pass === undefined,
-    legacyData ? `boardConfig=${JSON.stringify(legacyData.boardConfig)}` : 'no data');
+  const legacyBoardConfig = legacyData && legacyData.boardConfig;
+  record('legacy response has no rotated credentials or retired offline_id',
+    Boolean(legacyData)
+      && (legacyBoardConfig === undefined
+        || (legacyBoardConfig.offline_id === undefined
+          && legacyBoardConfig.pwd === undefined
+          && legacyBoardConfig.mqtt_user === undefined
+          && legacyBoardConfig.mqtt_pass === undefined)),
+    legacyData ? `boardConfig=${JSON.stringify(legacyBoardConfig)}` : 'no data');
   record('legacy client password still works when disabled', legacyMatches === true, `match=${legacyMatches}`);
   record('legacy room has no server secret hash',
     Boolean(legacyStored) && legacyStored.roomSecretHash === undefined,
     legacyStored ? `roomSecretHash=${legacyStored.roomSecretHash}` : 'no room');
-  record('legacy room still receives an offlineId',
-    Boolean(legacyStored) && legacyStored.offlineId === legacyData.boardConfig.offline_id,
-    legacyStored ? `offlineId=${legacyStored.offlineId}` : 'no room');
 
   await stopServer();
   console.log(results.join('\n'));

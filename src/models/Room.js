@@ -1,7 +1,6 @@
 const mongoose = require('mongoose');
 const { ROOM_TYPES } = require('../constants/roomTypes');
 const bcrypt = require('bcryptjs');
-const { generateOfflineId } = require('../utils/roomOfflineId');
 
 
 const roomSchema = new mongoose.Schema({
@@ -37,9 +36,13 @@ const roomSchema = new mongoose.Schema({
   mqttProvisioningError: { type: String },
   esp_component_connected: { type: Boolean, default: false },
   esp_id: { type: String },
-  // Stable, retrievable identifier used by the mobile app and board in offline
-  // mode. Not an authentication secret and never rotated.
-  offlineId: { type: String }
+  // AES-256-GCM envelope for the 64-hex local key, bound by AAD to the room
+  // and board. Never serialized; read only through GET /local-key.
+  localKey: { type: String },
+  localKeyDeviceId: { type: String },
+  localKeyVersion: { type: Number, default: 0 },
+  localKeyUpdatedAt: { type: Date },
+  localKeyUpdatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }
 }, { timestamps: true });
 
 const BCRYPT_HASH_PATTERN = /^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/;
@@ -52,6 +55,15 @@ function isBcryptHash(value) {
 // keeps callers that already hold a hash from double-hashing it.
 roomSchema.pre('save', async function (next) {
   try {
+    // Re-pairing a room to a different board invalidates any key bound to the
+    // old board. Bump the version so stale writes cannot overwrite the reset.
+    if (!this.isNew && this.isModified('esp_id')) {
+      this.localKey = undefined;
+      this.localKeyDeviceId = undefined;
+      this.localKeyUpdatedAt = new Date();
+      this.localKeyUpdatedBy = undefined;
+      this.localKeyVersion = (this.localKeyVersion || 0) + 1;
+    }
     for (const field of ['roomPassword', 'roomSecretHash']) {
       if (this.isModified(field) && this[field] && !isBcryptHash(this[field])) {
         this[field] = await bcrypt.hash(this[field], 10);
@@ -71,9 +83,6 @@ roomSchema.pre('validate', function (next) {
   if (!this.esp_id) {
     this.esp_id = `esp_${this._id}`;
   }
-  if (!this.offlineId) {
-    this.offlineId = generateOfflineId();
-  }
   next();
 });
 
@@ -84,18 +93,18 @@ roomSchema.index(
   { unique: true, partialFilterExpression: { esp_id: { $type: 'string' } } }
 );
 
-roomSchema.index(
-  { offlineId: 1 },
-  { unique: true, partialFilterExpression: { offlineId: { $type: 'string' } } }
-);
-
-// Never serialize room credentials. Endpoints that need to return the
-// plaintext secret do so explicitly and only once.
+// Never serialize local-key material or credential hashes. The key is
+// returned only by the dedicated no-store GET endpoint after decryption.
 roomSchema.set('toJSON', {
   transform: (doc, ret) => {
     delete ret.roomPassword;
     delete ret.roomSecretHash;
     delete ret.mqttProvisioningError;
+    delete ret.localKey;
+    delete ret.localKeyDeviceId;
+    delete ret.localKeyVersion;
+    delete ret.localKeyUpdatedAt;
+    delete ret.localKeyUpdatedBy;
     return ret;
   }
 });

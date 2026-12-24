@@ -182,7 +182,12 @@ async function setupAdminJS() {
             roomSecretHash: { isVisible: false },
             roomSecretVersion: { isVisible: false },
             roomSecretRotatedAt: { isVisible: false },
-            mqttProvisioningError: { isVisible: false }
+            mqttProvisioningError: { isVisible: false },
+            localKey: { isVisible: false },
+            localKeyDeviceId: { isVisible: false },
+            localKeyVersion: { isVisible: false },
+            localKeyUpdatedAt: { isVisible: false },
+            localKeyUpdatedBy: { isVisible: false }
           }
         }
       },

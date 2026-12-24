@@ -6,6 +6,7 @@
  */
 
 const logger = require('./logger');
+const { validateLocalKeyEnv } = require('../utils/localKey');
 
 const REQUIRED_VARS = [
   'MONGODB_URI',
@@ -55,6 +56,10 @@ function validateEnv() {
       warnings.push(`Feature "${feature}" is disabled (missing: ${missing.join(', ')})`);
     }
   }
+
+  // Local-key feature config is optional when disabled, but must be coherent
+  // when enabled. Validation reads the environment at startup only.
+  errors.push(...validateLocalKeyEnv());
 
   // Output warnings
   if (warnings.length > 0) {
