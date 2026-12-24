@@ -175,7 +175,8 @@ never echoes it. See the mobile and ESP firmware handoffs for the wire contract.
 
 - Changing `esp_id` clears local-key fields and increments `localKeyVersion`,
   for both document saves and query updates (`updateOne`, `updateMany`,
-  `findOneAndUpdate`, `findByIdAndUpdate`).
+  `findOneAndUpdate`, `findByIdAndUpdate`). Resubmitting the same `esp_id` in a
+  whole-document update leaves the key and version untouched.
 - After re-pair, `GET` returns `404`; a new key can be created with
   `PUT expectedVersion: 0` and receives the next monotonic version.
 - Deleting a room removes its stored local key.

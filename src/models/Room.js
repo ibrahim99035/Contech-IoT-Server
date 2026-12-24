@@ -63,6 +63,40 @@ function updateSetsEspId(update) {
   return Boolean(update.$set && Object.prototype.hasOwnProperty.call(update.$set, 'esp_id'));
 }
 
+function readUpdatedEspId(update) {
+  if (update.$set && Object.prototype.hasOwnProperty.call(update.$set, 'esp_id')) {
+    return update.$set.esp_id;
+  }
+  return update.esp_id;
+}
+
+function normalizeEspId(value) {
+  return value === undefined || value === null ? '' : String(value);
+}
+
+async function updateChangesEspId(query) {
+  const update = query.getUpdate();
+  const nextEspId = normalizeEspId(readUpdatedEspId(update));
+  const filter = query.getFilter() || {};
+
+  if (query.op === 'updateMany') {
+    // Skip the reset only when every matched room already holds the value.
+    const changingFilter = nextEspId
+      ? { $and: [filter, { esp_id: { $ne: nextEspId } }] }
+      : {
+          $and: [
+            filter,
+            { esp_id: { $exists: true, $nin: [null, ''] } }
+          ]
+        };
+    return Boolean(await query.model.exists(changingFilter));
+  }
+
+  const current = await query.model.findOne(filter).select('esp_id').lean();
+  if (!current) return false;
+  return normalizeEspId(current.esp_id) !== nextEspId;
+}
+
 function resetLocalKeyInUpdate(update) {
   if (!update || Array.isArray(update)) return update;
   const hasOperators = Object.keys(update).some((key) => key.startsWith('$'));
@@ -111,15 +145,21 @@ roomSchema.pre('save', async function (next) {
 });
 
 // Query updates bypass document middleware. Mirror the re-pair cleanup for
-// updateOne/updateMany/findOneAndUpdate so an esp_id change cannot leave a key
-// bound to the previous board or leave the write version stale.
-roomSchema.pre(['updateOne', 'updateMany', 'findOneAndUpdate', 'findByIdAndUpdate'], function (next) {
-  if (this._localKeyResetApplied) return next();
-  const update = this.getUpdate();
-  if (!updateSetsEspId(update)) return next();
-  this._localKeyResetApplied = true;
-  this.setUpdate(resetLocalKeyInUpdate(update));
-  next();
+// updateOne/updateMany/findOneAndUpdate so a genuine esp_id change cannot leave
+// a key bound to the previous board or leave the write version stale. Whole-
+// document updates that resubmit the existing esp_id must not clear the key.
+roomSchema.pre(['updateOne', 'updateMany', 'findOneAndUpdate', 'findByIdAndUpdate'], async function (next) {
+  try {
+    if (this._localKeyResetApplied) return next();
+    const update = this.getUpdate();
+    if (!updateSetsEspId(update)) return next();
+    if (!(await updateChangesEspId(this))) return next();
+    this._localKeyResetApplied = true;
+    this.setUpdate(resetLocalKeyInUpdate(update));
+    next();
+  } catch (error) {
+    next(error);
+  }
 });
 
 // Assign esp_id before the insert. Doing this in post('save') left a window where

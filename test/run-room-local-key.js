@@ -762,7 +762,9 @@ async function main() {
     fallbackAcls.some((acl) => acl.topic === `home-automation/esp/${legacyRoomAlias}/#`));
   await Room.deleteMany({ _id: { $in: [customAliasRoom._id, legacyAliasRoom._id] } });
 
-  // Query updates must mirror the save hook's local-key reset.
+  // Query updates must mirror the save hook's local-key reset on real re-pair,
+  // but must preserve the key when a whole-document update resubmits the same
+  // esp_id value.
   const hookRoom = await Room.create({
     name: 'Query Hook Room',
     type: 'other',
@@ -773,6 +775,47 @@ async function main() {
   await check('PUT local-key on query-hook room succeeds', 'PUT',
     `/api/rooms-handler/rooms/${hookRoom._id}/local-key`,
     { device_id: hookRoom.esp_id, lk: crypto.randomBytes(32).toString('hex'), expectedVersion: 0 }, creatorToken, 200);
+  const beforeNoopUpdate = await Room.findById(hookRoom._id);
+  await Room.updateOne(
+    { _id: hookRoom._id },
+    { $set: { name: 'Query Hook Room Renamed', esp_id: beforeNoopUpdate.esp_id } }
+  );
+  const afterNoopUpdate = await Room.findById(hookRoom._id);
+  record('updateOne with unchanged esp_id preserves the local key and version',
+    Boolean(afterNoopUpdate)
+      && afterNoopUpdate.name === 'Query Hook Room Renamed'
+      && afterNoopUpdate.localKey === beforeNoopUpdate.localKey
+      && afterNoopUpdate.localKeyDeviceId === beforeNoopUpdate.localKeyDeviceId
+      && afterNoopUpdate.localKeyVersion === beforeNoopUpdate.localKeyVersion,
+    afterNoopUpdate
+      ? `version=${afterNoopUpdate.localKeyVersion}, hasKey=${Boolean(afterNoopUpdate.localKey)}`
+      : 'missing');
+  const noopFindOneAndUpdate = await Room.findOneAndUpdate(
+    { _id: hookRoom._id },
+    { $set: { esp_id: beforeNoopUpdate.esp_id, name: 'Query Hook Room Renamed Again' } },
+    { new: true }
+  );
+  record('findOneAndUpdate with unchanged esp_id preserves the local key and version',
+    Boolean(noopFindOneAndUpdate)
+      && noopFindOneAndUpdate.name === 'Query Hook Room Renamed Again'
+      && noopFindOneAndUpdate.localKey === beforeNoopUpdate.localKey
+      && noopFindOneAndUpdate.localKeyDeviceId === beforeNoopUpdate.localKeyDeviceId
+      && noopFindOneAndUpdate.localKeyVersion === beforeNoopUpdate.localKeyVersion,
+    noopFindOneAndUpdate
+      ? `version=${noopFindOneAndUpdate.localKeyVersion}, hasKey=${Boolean(noopFindOneAndUpdate.localKey)}`
+      : 'missing');
+  await Room.updateMany(
+    { _id: hookRoom._id },
+    { $set: { esp_id: beforeNoopUpdate.esp_id } }
+  );
+  const afterNoopUpdateMany = await Room.findById(hookRoom._id);
+  record('updateMany with unchanged esp_id preserves the local key and version',
+    Boolean(afterNoopUpdateMany)
+      && afterNoopUpdateMany.localKey === beforeNoopUpdate.localKey
+      && afterNoopUpdateMany.localKeyVersion === beforeNoopUpdate.localKeyVersion,
+    afterNoopUpdateMany
+      ? `version=${afterNoopUpdateMany.localKeyVersion}, hasKey=${Boolean(afterNoopUpdateMany.localKey)}`
+      : 'missing');
   const afterFindOneAndUpdate = await Room.findOneAndUpdate(
     { _id: hookRoom._id },
     { $set: { esp_id: 'custom-hook-one' } },
