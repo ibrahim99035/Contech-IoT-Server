@@ -3,7 +3,7 @@
 **Audience:** Instinct (mobile/firmware coordination), Mahmoud/firmware
 
 **Date:** 2026-12-25
-**Status:** Implemented and deployed; admin-only OTA management with MQTT-over-TLS firmware delivery.
+**Status:** Implemented and deployed with fail-closed signature enforcement; admin-only OTA management with MQTT-over-TLS firmware delivery.
 
 This replaces the earlier OTA questionnaire. The server-side contract below is
 implemented; please pass it to firmware and the app team. There is no app-side
@@ -81,23 +81,37 @@ The server never creates or re-signs manifests: it stores and serves the exact
 | Upload files | Exactly three same-base-name files: `<name>.bin`, `<name>.manifest`, `<name>.json` |
 | Metadata JSON required fields | `hw_rev`, `slot` (`"A"`/`"B"`/`0`/`1`), `version_packed`, `size`, `sha256`, `key_id` |
 | Metadata cross-checks | JSON must match manifest and `.bin` length/SHA-256/key id; unknown JSON fields are ignored |
-| Signature verification | Required whenever `OTA_MANIFEST_PUBLIC_KEY` is configured; invalid signature/key id/unsupported key is rejected |
+| Signature verification | Always required; missing `OTA_MANIFEST_PUBLIC_KEY` rejects uploads with `503` (`OTA_MANIFEST_PUBLIC_KEY_MISSING`) and malformed keys reject with `500` (`OTA_MANIFEST_PUBLIC_KEY_INVALID`) |
+| Invalid signature / key id | Invalid ECDSA signature, wrong `key_id`, or unsupported key material is rejected (`400`, `OTA_SIGNATURE_INVALID`) |
 | Duplicate release | Same `(hw_rev, slot, version_packed)` is rejected with `409` |
 
 The public key may be PEM (`BEGIN PUBLIC KEY`) or a 65-byte uncompressed P-256
-point in hex (64-byte `x || y` also accepted). Production should configure
-`OTA_MANIFEST_PUBLIC_KEY` with the firmware signing public key once available;
-without it, uploads are structurally validated but signatures are not checked.
+point in hex (64-byte `x || y` also accepted). Set `OTA_MANIFEST_PUBLIC_KEY` in
+the deployment `.env` to the firmware signing public key. Uploads fail closed
+until it is configured and valid; `scripts/provision-secrets.sh` validates the
+configured key on deploy (logging only the derived key id) and warns when it is
+missing.
 
 ## 3. Serving, triggers, and completion
 
 - A release is selected as the newest `version_packed` for the exact
   `(hw_rev, slot)` requested by the board. Slots A and B are isolated.
+- The request frame's running version is compared with the selected release:
+  a newer release is served; an equal or older release is served only when the
+  manifest's allow-downgrade flag (`0x0001`) is set. Otherwise the request is
+  answered with silence and the room records the skipped decision.
 - Uploaded artifacts live on the persistent `ota-releases` volume (container
   path `/app/ota-releases`, override with `OTA_RELEASES_DIR`). MongoDB stores
   only release metadata in `OtaRelease`. Stored manifest and image are re-read
-  and re-verified on every serve; a tampered/corrupted/missing file is refused
-  with silence.
+  and re-verified whenever a manifest is served; a tampered/corrupted/missing
+  file is refused with silence. Chunks are read from disk per request against
+  the image's verified file identity instead of retaining a full image buffer
+  per room; a file changed mid-transfer is refused and the session is dropped.
+- Every OTA publish uses QoS 1 with a broker confirmation callback. Trigger
+  results report success only after broker acceptance (timeout
+  `OTA_PUBLISH_CONFIRM_TIMEOUT_MS`, default 5000 ms); if the broker rejects the
+  publish, an online trigger returns `503` (`OTA_MQTT_UNAVAILABLE`) and a
+  manifest/chunk response is simply not sent.
 - An admin trigger publishes `ota/check` immediately for an online board. For
   an offline board one pending trigger is stored per room and replayed once
   when that board next sends `diag`. Repeated triggers within the cooldown
@@ -105,14 +119,12 @@ without it, uploads are structurally validated but signatures are not checked.
 - Completion is inferred **only** from `diag`: when the board reports `fw`
   matching the served release version and `slot` matching the served slot, the
   server records completion on the release observation and clears the active
-  session. `diag` with a non-matching `fw` or slot does not complete it and
-  clears any active transfer session because a new `diag` follows auth.
+  session. Repeated `diag` messages with a non-matching `fw` or slot do not
+  complete or clear an active transfer session.
 - Active transfer sessions expire after inactivity (`OTA_SESSION_IDLE_TIMEOUT_MS`,
   default 120000 ms). Duplicate manifest requests while the same session is
-  active resend the manifest and reuse the session.
-- Manifest flags are stored and surfaced for firmware policy; the server always
-  selects the newest version for the slot and does not itself decide downgrade
-  eligibility.
+  active resend the manifest and reuse the session; a request for a different
+  release/slot replaces the session.
 
 ## 4. Admin tools
 
@@ -148,11 +160,13 @@ returns `404` at nginx as well. It remains a development aid only.
 ## 5. Validation status
 
 - `npm run test:ota` covers the 18-byte request and 120-byte manifest codecs,
-  ECDSA verification, strict upload validation, release selection/slot
-  isolation, chunk offsets and byte fidelity, corrupted-file refusal, triggers
-  and offline replay, session timeout, `diag` completion, AdminJS page handler
-  authorization/CRUD/temp-file cleanup, board ACL boundaries, and QoS 1 /
-  `retain=false` publishes.
+  mandatory ECDSA verification, fail-closed missing/invalid key rejection,
+  strict upload validation, version/downgrade policy, release selection/slot
+  isolation, disk-backed chunk offsets and byte fidelity, corrupted-file and
+  mid-transfer tamper refusal, broker-confirmed publishes, triggers and offline
+  replay, non-completion `diag` session retention, matching-completion clearing,
+  session timeout, AdminJS page handler authorization/CRUD/temp-file cleanup,
+  board ACL boundaries, and QoS 1 / `retain=false` publishes.
 - `npm run test:room-local-key` and the rest/local-key/MQTT provisioning suites
   remain green alongside OTA.
 - Production checks after deployment: `/health/ready` returns `200`,

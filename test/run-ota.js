@@ -42,6 +42,7 @@ process.env.OTA_RELEASES_DIR = OTA_DIR;
 delete process.env.OTA_MANIFEST_PUBLIC_KEY;
 delete process.env.OTA_SESSION_IDLE_TIMEOUT_MS;
 delete process.env.OTA_TRIGGER_COOLDOWN_MS;
+delete process.env.OTA_PUBLISH_CONFIRM_TIMEOUT_MS;
 
 const { startServer, stopServer } = require('./lib/bootstrap');
 const { request } = require('./lib/httpClient');
@@ -510,6 +511,28 @@ async function main() {
   record('OTA admin can list releases', response.statusCode === 200 && Array.isArray(response.body.data));
 
   // ── 3. Upload validation ─────────────────────────────────────────────────
+  const keyRequiredRelease = makeRelease({
+    baseName: 'fw-key-required',
+    slot: 'A',
+    version: { major: 2, minor: 0, patch: 1 },
+    image: makeImage(128, 8),
+    keyPair
+  });
+  response = await uploadFiles(keyRequiredRelease.files, adminToken);
+  record('upload fails closed when OTA_MANIFEST_PUBLIC_KEY is not configured',
+    response.statusCode === 503
+      && response.body.code === 'OTA_MANIFEST_PUBLIC_KEY_MISSING'
+      && (await OtaRelease.countDocuments({})) === 0,
+    `status=${response.statusCode} body=${JSON.stringify(response.body).slice(0, 160)}`);
+
+  process.env.OTA_MANIFEST_PUBLIC_KEY = 'not-a-valid-public-key';
+  response = await uploadFiles(keyRequiredRelease.files, adminToken);
+  record('upload rejects a malformed configured OTA_MANIFEST_PUBLIC_KEY',
+    response.statusCode === 500
+      && response.body.code === 'OTA_MANIFEST_PUBLIC_KEY_INVALID'
+      && (await OtaRelease.countDocuments({})) === 0,
+    `status=${response.statusCode} body=${JSON.stringify(response.body).slice(0, 160)}`);
+
   process.env.OTA_MANIFEST_PUBLIC_KEY = keyPair.pem;
 
   const releaseA = makeRelease({
@@ -686,15 +709,38 @@ async function main() {
   record('upload whose key_id differs from configured public key is rejected',
     response.statusCode === 400 && response.body.code === 'OTA_SIGNATURE_INVALID');
 
-  // Numeric key_id and numeric slot accepted, unknown fields ignored; and when
-  // no public key is configured, an unverified signature is not rejected.
+  // Numeric key_id and numeric slot accepted, unknown fields ignored.
+  const numericRelease = makeRelease({
+    baseName: 'numeric',
+    slot: 0,
+    jsonSlot: 0,
+    version: { major: 2, minor: 0, patch: 1 },
+    image: makeImage(256, 18),
+    keyPair,
+    keyIdOverride: keyPair.keyId,
+    jsonOverrides: { key_id: keyPair.keyId }
+  });
+  response = await uploadFiles(numericRelease.files, adminToken);
+  record('upload accepts uint32 key_id, numeric slot and unknown metadata fields',
+    response.statusCode === 201 && response.body.data.key_id === keyPair.keyIdHex,
+    `status=${response.statusCode} body=${JSON.stringify(response.body).slice(0, 180)}`);
+  const numericId = response.body.data && response.body.data.id;
+  if (numericId) {
+    response = await request(PORT, 'DELETE', `/admin/dashboard/ota/releases/${numericId}`, null, adminToken);
+    record('admin can delete an uploaded release', response.statusCode === 200);
+    response = await request(PORT, 'GET', `/admin/dashboard/ota/releases/${numericId}`, null, adminToken);
+    record('deleted release is no longer returned', response.statusCode === 404);
+  }
+
+  // Even a structurally valid unsigned manifest must be rejected once the key
+  // is removed, and no release metadata may be written.
   delete process.env.OTA_MANIFEST_PUBLIC_KEY;
   const unsignedRelease = makeRelease({
     baseName: 'unsigned',
     slot: 0,
     jsonSlot: 0,
     version: { major: 2, minor: 0, patch: 1 },
-    image: makeImage(256, 18),
+    image: makeImage(256, 19),
     keyPair,
     keyIdOverride: keyPair.keyId,
     jsonOverrides: { key_id: keyPair.keyId }
@@ -706,16 +752,11 @@ async function main() {
     privateKey: null
   });
   response = await uploadFiles(unsignedRelease.files, adminToken);
-  record('upload accepts uint32 key_id, numeric slot and unknown metadata fields',
-    response.statusCode === 201 && response.body.data.key_id === keyPair.keyIdHex,
-    `status=${response.statusCode} body=${JSON.stringify(response.body).slice(0, 180)}`);
-  const unsignedId = response.body.data && response.body.data.id;
-  if (unsignedId) {
-    response = await request(PORT, 'DELETE', `/admin/dashboard/ota/releases/${unsignedId}`, null, adminToken);
-    record('admin can delete an uploaded release', response.statusCode === 200);
-    response = await request(PORT, 'GET', `/admin/dashboard/ota/releases/${unsignedId}`, null, adminToken);
-    record('deleted release is no longer returned', response.statusCode === 404);
-  }
+  record('unsigned upload is rejected fail-closed when the public key is missing',
+    response.statusCode === 503
+      && response.body.code === 'OTA_MANIFEST_PUBLIC_KEY_MISSING'
+      && (await OtaRelease.countDocuments({ version_packed: unsignedRelease.versionPacked })) === 0,
+    `status=${response.statusCode} body=${JSON.stringify(response.body).slice(0, 160)}`);
 
   // Re-enable key verification for remaining valid uploads.
   process.env.OTA_MANIFEST_PUBLIC_KEY = keyPair.pem;
@@ -751,6 +792,34 @@ async function main() {
   clearPublished();
   await inject(
     boardTopic(roomA.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 0, hwRev: 1, versionPacked: 0x02000003 })
+  );
+  const equalVersionStatus = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomA._id}`, null, adminToken
+  );
+  record('board already running the selected version is answered with silence and no session',
+    published.length === 0
+      && equalVersionStatus.body.data.sessions.length === 0
+      && equalVersionStatus.body.data.observations[0].lastSkip
+      && equalVersionStatus.body.data.observations[0].lastSkip.reason === 'already-at-version');
+
+  clearPublished();
+  await inject(
+    boardTopic(roomA.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 0, hwRev: 1, versionPacked: 0x02000004 })
+  );
+  const downgradeStatus = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomA._id}`, null, adminToken
+  );
+  record('board running a newer version is not served an older release without allow-downgrade',
+    published.length === 0
+      && downgradeStatus.body.data.sessions.length === 0
+      && downgradeStatus.body.data.observations[0].lastSkip
+      && downgradeStatus.body.data.observations[0].lastSkip.reason === 'downgrade-not-allowed');
+
+  clearPublished();
+  await inject(
+    boardTopic(roomA.esp_id, 'ota/req'),
     makeManifestFrame({ slot: 0, hwRev: 1, versionPacked: 0x02000002 })
   );
   const manifestPublishesA = publishedFor(boardTopic(roomA.esp_id, 'ota/res/manifest'));
@@ -777,6 +846,14 @@ async function main() {
     manifestPublishesB.length === 1
       && manifestPublishesB[0].payload.equals(releaseB.manifest)
       && !manifestPublishesB[0].payload.equals(releaseA.manifest));
+
+  clearPublished();
+  await inject(
+    boardTopic(roomA.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 1, hwRev: 1, versionPacked: 0x02000005 })
+  );
+  record('slot B downgrade refusal also answers with silence',
+    publishedFor(boardTopic(roomA.esp_id, 'ota/res/manifest')).length === 0);
 
   // Custom persisted board id and legacy alias.
   clearPublished();
@@ -981,6 +1058,60 @@ async function main() {
       && reusedTrigger.triggerId === onlineTrigger.triggerId
       && publishedFor(checkTopicA).length === 0);
 
+  // Broker confirmation: trigger must wait for the QoS 1 publish callback and
+  // must not report success when the broker rejects the publish.
+  clearPublished();
+  otaService.resetOtaState();
+  roomEspConnections.clear();
+  roomEspConnections.set(String(roomA._id), new Set([roomA.esp_id]));
+  const originalFakePublish = context.client.publish;
+  let heldPublishCallback = null;
+  context.client.publish = (topic, payload, options, callback) => {
+    const buffer = Buffer.isBuffer(payload) ? Buffer.from(payload) : Buffer.from(String(payload));
+    published.push({ topic, payload: buffer, options: options || {} });
+    heldPublishCallback = callback;
+    return true;
+  };
+  let triggerRequestSettled = false;
+  const pendingTriggerRequest = request(
+    PORT,
+    'POST',
+    '/admin/dashboard/ota/trigger',
+    { roomId: roomA._id.toString() },
+    adminToken
+  ).then((res) => {
+    triggerRequestSettled = true;
+    return res;
+  });
+  await sleep(80);
+  const waitedForConfirmation = !triggerRequestSettled && typeof heldPublishCallback === 'function';
+  if (typeof heldPublishCallback === 'function') heldPublishCallback(null);
+  response = await pendingTriggerRequest;
+  record('online trigger waits for broker PUBACK before reporting success',
+    waitedForConfirmation
+      && response.statusCode === 200
+      && response.body.data.results[0].status === 'triggered'
+      && response.body.data.results[0].published === true
+      && publishedFor(checkTopicA).length === 1);
+
+  clearPublished();
+  otaService.resetOtaState();
+  roomEspConnections.set(String(roomA._id), new Set([roomA.esp_id]));
+  context.client.publish = (topic, payload, options, callback) => {
+    const buffer = Buffer.isBuffer(payload) ? Buffer.from(payload) : Buffer.from(String(payload));
+    published.push({ topic, payload: buffer, options: options || {} });
+    callback(new Error('broker rejected publish'));
+    return true;
+  };
+  response = await request(PORT, 'POST', '/admin/dashboard/ota/trigger', {
+    roomId: roomA._id.toString()
+  }, adminToken);
+  record('online trigger reports 503 when the broker rejects the publish',
+    response.statusCode === 503 && response.body.code === 'OTA_MQTT_UNAVAILABLE');
+
+  clearPublished();
+  otaService.resetOtaState();
+  context.client.publish = originalFakePublish;
   // Offline room stores one pending trigger; diag replays check once.
   clearPublished();
   roomEspConnections.clear();
@@ -1062,8 +1193,20 @@ async function main() {
   statusResponse = await request(
     PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomA._id}`, null, adminToken
   );
-  record('diag with a non-matching fw does not mark the served release completed',
-    !statusResponse.body.data.observations[0].lastCompletion);
+  record('diag with a non-matching fw does not mark completion or clear the active session',
+    !statusResponse.body.data.observations[0].lastCompletion
+      && statusResponse.body.data.sessions.length === 1);
+
+  clearPublished();
+  await inject(
+    boardTopic(roomA.esp_id, 'ota/req'),
+    makeChunkFrame({ slot: 0, hwRev: 1, offset: 0, maxLen: 1024 })
+  );
+  const chunkAfterDiag = publishedFor(boardTopic(roomA.esp_id, 'ota/res/chunk'));
+  record('active session keeps serving chunks after a non-completion diag',
+    chunkAfterDiag.length === 1
+      && protocol.parseChunkPayload(chunkAfterDiag[0].payload).data
+        .equals(releaseA.image.subarray(0, 1024)));
 
   await inject(boardTopic(roomA.esp_id, 'diag'), JSON.stringify({
     fw: '2.0.3', slot: 'B', hw: 1, ota: 'idle'
@@ -1071,8 +1214,9 @@ async function main() {
   statusResponse = await request(
     PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomA._id}`, null, adminToken
   );
-  record('diag with matching fw but the wrong slot does not mark completion',
-    !statusResponse.body.data.observations[0].lastCompletion);
+  record('diag with matching fw but the wrong slot does not mark completion or clear session',
+    !statusResponse.body.data.observations[0].lastCompletion
+      && statusResponse.body.data.sessions.length === 1);
   await inject(boardTopic(roomA.esp_id, 'ota/req'),
     makeManifestFrame({ slot: 0, hwRev: 1, versionPacked: 0x02000002 }));
   for (let offset = 0; offset < releaseA.image.length; offset += 1024) {
@@ -1177,6 +1321,33 @@ async function main() {
     publishedFor(boardTopic(roomC.esp_id, 'ota/res/manifest')).length === 0);
   fs.writeFileSync(manifestPath, originalManifest);
 
+  // Chunks are read from disk per request and the file identity is rechecked,
+  // so tampering after the manifest was served is refused mid-transfer.
+  clearPublished();
+  await inject(
+    boardTopic(roomC.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 0, hwRev: 1, versionPacked: 0x02000002 })
+  );
+  const sessionBeforeTamper = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomC._id}`, null, adminToken
+  );
+  fs.writeFileSync(imagePath, corruptedImage);
+  clearPublished();
+  await inject(
+    boardTopic(roomC.esp_id, 'ota/req'),
+    makeChunkFrame({ slot: 0, hwRev: 1, offset: 0, maxLen: 1024 })
+  );
+  const sessionAfterTamper = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomC._id}`, null, adminToken
+  );
+  record('image changed after manifest success is refused and drops the session',
+    sessionBeforeTamper.body.data.sessions.length === 1
+      && publishedFor(boardTopic(roomC.esp_id, 'ota/res/chunk')).length === 0
+      && sessionAfterTamper.body.data.sessions.length === 0
+      && sessionAfterTamper.body.data.observations[0].lastError
+      && sessionAfterTamper.body.data.observations[0].lastError.code === 'OTA_RELEASE_CORRUPTED');
+  fs.writeFileSync(imagePath, originalImage);
+
   const releaseANew = makeRelease({
     baseName: 'fw-a-new',
     slot: 'A',
@@ -1204,11 +1375,11 @@ async function main() {
     response.statusCode === 200
       && (await OtaRelease.findById(releaseANewId)) === null
       && !fs.existsSync(path.join(OTA_DIR, (await OtaRelease.findOne({ version_packed: releaseANew.versionPacked }).lean() || {}).storage_key || 'deleted-check')));
-  // Verify the previous newest release is served again.
+  // Verify the previous newest release is served again to an older board.
   clearPublished();
   await inject(
     boardTopic(roomA.esp_id, 'ota/req'),
-    makeManifestFrame({ slot: 0, hwRev: 1, versionPacked: 0x02000003 })
+    makeManifestFrame({ slot: 0, hwRev: 1, versionPacked: 0x02000002 })
   );
   servedLatest = publishedFor(boardTopic(roomA.esp_id, 'ota/res/manifest'));
   record('deleting the newest release falls back to the next newest release',
@@ -1221,6 +1392,41 @@ async function main() {
     record('older release delete succeeds', response.statusCode === 200);
   }
   void newReleaseDir;
+
+  // Manifest allow-downgrade bit permits serving an older release to a board on
+  // a newer version; a matching signed release is required.
+  const releaseAllowDowngrade = makeRelease({
+    baseName: 'fw-b-downgrade',
+    slot: 'B',
+    version: { major: 9, minor: 9, patch: 10 },
+    flags: protocol.MANIFEST_FLAG_ALLOW_DOWNGRADE,
+    image: makeImage(256, 31),
+    keyPair
+  });
+  response = await uploadFiles(releaseAllowDowngrade.files, adminToken);
+  record('allow-downgrade release upload succeeds',
+    response.statusCode === 201 && response.body.data.allow_downgrade === true);
+  const releaseAllowDowngradeId = response.body.data && response.body.data.id;
+  clearPublished();
+  await inject(
+    boardTopic(roomA.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 1, hwRev: 1, versionPacked: protocol.packVersion(9, 9, 11) })
+  );
+  const downgradeAllowedPublishes = publishedFor(boardTopic(roomA.esp_id, 'ota/res/manifest'));
+  record('older release is served when its manifest allows downgrade',
+    downgradeAllowedPublishes.length === 1
+      && downgradeAllowedPublishes[0].payload.equals(releaseAllowDowngrade.manifest));
+  if (releaseAllowDowngradeId) {
+    response = await request(
+      PORT,
+      'DELETE',
+      `/admin/dashboard/ota/releases/${releaseAllowDowngradeId}`,
+      null,
+      adminToken
+    );
+    record('allow-downgrade release delete succeeds', response.statusCode === 200);
+  }
+  otaService.resetOtaState();
 
   // ── 9b. AdminJS OTA page handler ─────────────────────────────────────────
   const adminSession = { _id: String(admin._id), email: admin.email, role: 'admin' };

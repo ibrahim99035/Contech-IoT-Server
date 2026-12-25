@@ -152,7 +152,7 @@ GitHub Actions (main) --OIDC--> IAM role --SSM Send-Command--> EC2
 | VPS component | AWS Phase 1 (free tier) | Notes |
 |---|---|---|
 | Host + Docker | EC2 `t3.micro`, Ubuntu 24.04, 30 GB gp3 | Tight RAM; see §6.4 |
-| `contech-api` | Same container from GHCR | No app change; `.env` identical except rotated non-JWT secrets; restore `ota-releases` volume and keep `OTA_MANIFEST_PUBLIC_KEY` |
+| `contech-api` | Same container from GHCR | No app change; `.env` identical except rotated non-JWT secrets; restore `ota-releases` volume and copy the valid `OTA_MANIFEST_PUBLIC_KEY` (OTA uploads fail closed without it) |
 | `contech-mongodb` | Same container, EBS volume | Restore from `mongodump`; re-init `rs0`; recreate app users |
 | `contech-redis` | Same container | Restore volume to keep delayed job |
 | `contech-mqtt` | Same container, EIP:8883 | Image built in CI (not on the micro) |
@@ -267,7 +267,7 @@ deploy/aws/
 | Mongo data | < 1 MB / 8 KB dump | Final `mongodump` + restore; recreate `contech_user` and `contech_admin` |
 | Redis data | 6 keys | Stop Redis, tar `contech-smart-home-app_redis-data`, restore |
 | Mosquitto data | 12 KB | Tar `mosquitto/data` |
-| OTA releases | per-release image (max 520,192 B) + manifest + metadata | Tar `contech-smart-home-app_ota-releases` volume or re-upload signed releases; keep `OTA_MANIFEST_PUBLIC_KEY` in `/contech/prod/env` |
+| OTA releases | per-release image (max 520,192 B) + manifest + metadata | Tar `contech-smart-home-app_ota-releases` volume or re-upload signed releases; keep the valid `OTA_MANIFEST_PUBLIC_KEY` in `/contech/prod/env` (uploads fail closed without it) |
 | App logs | 48 MB | Skip |
 | OpenObserve data | 567 MB | **Skip — start fresh** |
 | `.env.bak.*`, `passwd.bak.*` | small | Do not migrate; shred during VPS cleanup |

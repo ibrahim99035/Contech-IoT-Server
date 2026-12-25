@@ -5,6 +5,10 @@
  * contract. The board ignores payloads on `ota/check`; no error response is
  * ever published on the manifest or chunk topics.
  *
+ * A publish is only reported as successful after the broker acknowledges the
+ * QoS 1 publish (the mqtt.js callback completes without error), or after the
+ * confirmation timeout expires and the publish is treated as failed.
+ *
  * @module mqtt/publishers/otaPublisher
  */
 
@@ -14,29 +18,65 @@ const { context } = require('../context');
 const { topics } = require('../topics');
 const logger = require('../../config/logger');
 
-function publishChecked(topic, payload, label) {
-  if (!context.client || !context.client.connected) {
-    logger.error(`MQTT client not connected (${label})`, { topic });
-    return false;
-  }
+const DEFAULT_PUBLISH_CONFIRM_TIMEOUT_MS = 5000;
 
-  try {
-    context.client.publish(topic, payload, { qos: 1, retain: false }, (error) => {
-      if (error) {
-        logger.error(`${label} publish failed`, { topic, error: error.message });
-      }
-    });
-    return true;
-  } catch (error) {
-    logger.error(`${label} publish threw`, { topic, error: error.message });
-    return false;
-  }
+function getPublishConfirmTimeoutMs() {
+  const raw = Number(process.env.OTA_PUBLISH_CONFIRM_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw > 0
+    ? Math.floor(raw)
+    : DEFAULT_PUBLISH_CONFIRM_TIMEOUT_MS;
+}
+
+function publishChecked(topic, payload, label) {
+  return new Promise((resolve) => {
+    if (!context.client || !context.client.connected) {
+      logger.error(`MQTT client not connected (${label})`, { topic });
+      resolve(false);
+      return;
+    }
+
+    let settled = false;
+    let timer = null;
+    const timeoutMs = getPublishConfirmTimeoutMs();
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(ok);
+    };
+
+    timer = setTimeout(() => {
+      logger.error(`${label} publish was not confirmed by the broker`, { topic, timeoutMs });
+      finish(false);
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    try {
+      context.client.publish(
+        topic,
+        payload,
+        { qos: 1, retain: false },
+        (error) => {
+          if (error) {
+            logger.error(`${label} publish failed`, { topic, error: error.message });
+            finish(false);
+            return;
+          }
+          finish(true);
+        }
+      );
+    } catch (error) {
+      logger.error(`${label} publish threw`, { topic, error: error.message });
+      finish(false);
+    }
+  });
 }
 
 /**
  * Trigger a board update check. The board ignores the payload content.
  * @param {string} boardId effective board id (for example `esp_<roomId>`)
  * @param {string|Buffer} [payload='1']
+ * @returns {Promise<boolean>} true only after broker confirmation
  */
 function publishOtaCheck(boardId, payload = '1') {
   return publishChecked(topics.otaCheck(boardId), payload, 'publishOtaCheck');
@@ -46,6 +86,7 @@ function publishOtaCheck(boardId, payload = '1') {
  * Publish the exact 120-byte signed manifest to a board.
  * @param {string} boardId
  * @param {Buffer} manifestBuffer
+ * @returns {Promise<boolean>} true only after broker confirmation
  */
 function publishOtaManifest(boardId, manifestBuffer) {
   return publishChecked(topics.otaManifestResponse(boardId), manifestBuffer, 'publishOtaManifest');
@@ -55,12 +96,14 @@ function publishOtaManifest(boardId, manifestBuffer) {
  * Publish a chunk payload (`offset || image bytes`) to a board.
  * @param {string} boardId
  * @param {Buffer} chunkPayload
+ * @returns {Promise<boolean>} true only after broker confirmation
  */
 function publishOtaChunk(boardId, chunkPayload) {
   return publishChecked(topics.otaChunkResponse(boardId), chunkPayload, 'publishOtaChunk');
 }
 
 module.exports = {
+  DEFAULT_PUBLISH_CONFIRM_TIMEOUT_MS,
   publishOtaCheck,
   publishOtaManifest,
   publishOtaChunk

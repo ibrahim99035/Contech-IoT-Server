@@ -43,6 +43,7 @@ const {
   writeReleaseFiles,
   removeReleaseFiles,
   loadVerifiedRelease,
+  readReleaseImageChunk,
   sha256Hex
 } = require('./otaStorage');
 const otaPublisher = require('../mqtt/publishers/otaPublisher');
@@ -373,7 +374,7 @@ function validateReleaseMetadata({ baseName, binFile, manifestFile, jsonFile, pu
     throw new OtaServiceError('Firmware image SHA-256 does not match the manifest', 400, 'OTA_IMAGE_HASH_MISMATCH');
   }
 
-  if (publicKey && !verifyManifestSignature(manifest, publicKey)) {
+  if (!publicKey || !verifyManifestSignature(manifest, publicKey)) {
     throw new OtaServiceError(
       'Manifest ECDSA signature is invalid or does not match the configured public key',
       400,
@@ -410,6 +411,13 @@ async function uploadRelease({ files, uploadedBy = null }) {
       error.message,
       500,
       error.code || 'OTA_MANIFEST_PUBLIC_KEY_INVALID'
+    );
+  }
+  if (!publicKey) {
+    throw new OtaServiceError(
+      'OTA_MANIFEST_PUBLIC_KEY is not configured; refusing unverified OTA release uploads',
+      503,
+      'OTA_MANIFEST_PUBLIC_KEY_MISSING'
     );
   }
 
@@ -490,7 +498,7 @@ async function uploadRelease({ files, uploadedBy = null }) {
     version: meta.version,
     size: meta.size,
     keyId: keyIdToHex(meta.key_id),
-    signedVerified: Boolean(publicKey)
+    signedVerified: true
   });
 
   return releaseToJson(created);
@@ -573,6 +581,7 @@ async function handleManifestRequest({ roomId, boardId, frame }) {
       hw_rev: frame.hwRev,
       slot: frame.slotLabel,
       running_version_packed: frame.version,
+      running_version: formatVersion(frame.version),
       at: new Date(now).toISOString()
     }
   });
@@ -614,6 +623,40 @@ async function handleManifestRequest({ roomId, boardId, frame }) {
     return { answered: false, reason: 'release-corrupted' };
   }
 
+  const releaseVersion = verified.manifest.versionPacked >>> 0;
+  const runningVersion = frame.version >>> 0;
+  const allowDowngrade = Boolean(verified.manifest.allowDowngrade);
+  if (releaseVersion <= runningVersion && !allowDowngrade) {
+    sessions.delete(roomKey);
+    const reason = releaseVersion === runningVersion ? 'already-at-version' : 'downgrade-not-allowed';
+    updateObservation(roomKey, {
+      lastSkip: {
+        reason,
+        releaseId: String(release._id),
+        release_version: verified.manifest.version,
+        release_version_packed: releaseVersion,
+        running_version: formatVersion(runningVersion),
+        running_version_packed: runningVersion,
+        allow_downgrade: allowDowngrade,
+        at: new Date(now).toISOString()
+      }
+    });
+    logger.info('OTA manifest request skipped by version policy', {
+      roomId: roomKey,
+      boardId,
+      reason,
+      releaseVersion: verified.manifest.version,
+      runningVersion: formatVersion(runningVersion),
+      allowDowngrade
+    });
+    return {
+      answered: false,
+      reason,
+      runningVersionPacked: runningVersion,
+      releaseVersionPacked: releaseVersion
+    };
+  }
+
   let session = sessions.get(roomKey);
   let reused = false;
   let createdSession = false;
@@ -626,6 +669,9 @@ async function handleManifestRequest({ roomId, boardId, frame }) {
   ) {
     reused = true;
     session.boardId = boardId;
+    session.manifestBuffer = verified.manifestBuffer;
+    session.storageKey = release.storage_key;
+    session.imageIdentity = verified.imageIdentity;
     session.manifestRequests += 1;
     session.lastActivityAt = now;
   } else {
@@ -642,7 +688,8 @@ async function handleManifestRequest({ roomId, boardId, frame }) {
       size: Number(release.size),
       sha256: release.sha256,
       manifestBuffer: verified.manifestBuffer,
-      imageBuffer: verified.imageBuffer,
+      storageKey: release.storage_key,
+      imageIdentity: verified.imageIdentity,
       startedAt: now,
       lastActivityAt: now,
       manifestRequests: 1,
@@ -655,7 +702,7 @@ async function handleManifestRequest({ roomId, boardId, frame }) {
     createdSession = true;
   }
 
-  const published = otaPublisher.publishOtaManifest(boardId, verified.manifestBuffer);
+  const published = await otaPublisher.publishOtaManifest(boardId, verified.manifestBuffer);
   if (!published) {
     if (createdSession) sessions.delete(roomKey);
     return { answered: false, reason: 'mqtt-unavailable', sessionId: session.id };
@@ -663,6 +710,7 @@ async function handleManifestRequest({ roomId, boardId, frame }) {
 
   if (createdSession) {
     updateObservation(roomKey, {
+      lastSkip: null,
       lastServed: {
         releaseId: session.releaseId,
         version_packed: session.version_packed,
@@ -697,7 +745,7 @@ async function handleManifestRequest({ roomId, boardId, frame }) {
   };
 }
 
-function handleChunkRequest({ roomId, boardId, frame }) {
+async function handleChunkRequest({ roomId, boardId, frame }) {
   pruneExpiredSessions();
   const roomKey = String(roomId);
   const now = Date.now();
@@ -731,13 +779,43 @@ function handleChunkRequest({ roomId, boardId, frame }) {
     return { answered: false, reason: 'empty-chunk' };
   }
 
-  const payload = buildChunkPayload(
-    frame.offset,
-    session.imageBuffer.subarray(frame.offset, frame.offset + length)
-  );
-  const published = otaPublisher.publishOtaChunk(boardId || session.boardId, payload);
+  let imageChunk;
+  try {
+    imageChunk = await readReleaseImageChunk(session.storageKey, {
+      offset: frame.offset,
+      length,
+      expectedIdentity: session.imageIdentity
+    });
+  } catch (error) {
+    if (sessions.get(roomKey) === session) sessions.delete(roomKey);
+    logger.error('Refusing OTA chunk from changed or unreadable release', {
+      roomId: roomKey,
+      boardId: boardId || session.boardId,
+      releaseId: session.releaseId,
+      sessionId: session.id,
+      error: error.message
+    });
+    updateObservation(roomKey, {
+      lastError: {
+        code: error.code || 'OTA_RELEASE_CORRUPTED',
+        message: error.message,
+        releaseId: session.releaseId,
+        at: new Date(now).toISOString()
+      }
+    });
+    return { answered: false, reason: 'release-corrupted' };
+  }
+  if (sessions.get(roomKey) !== session) {
+    return { answered: false, reason: 'session-replaced' };
+  }
+
+  const payload = buildChunkPayload(frame.offset, imageChunk);
+  const published = await otaPublisher.publishOtaChunk(boardId || session.boardId, payload);
   if (!published) {
     return { answered: false, reason: 'mqtt-unavailable' };
+  }
+  if (sessions.get(roomKey) !== session) {
+    return { answered: false, reason: 'session-replaced' };
   }
 
   session.boardId = boardId || session.boardId;
@@ -847,14 +925,16 @@ async function handleDiag({ roomId, boardId, payload }) {
   }
   updateObservation(roomKey, patch);
 
-  // A new diag follows a fresh room authentication; any prior in-memory
-  // transfer session belongs to an older connection.
-  const clearedSession = sessions.delete(roomKey);
+  // Repeated non-completion diag messages must not destroy an active
+  // transfer. Only an observed matching completion clears the session; stale
+  // sessions are otherwise removed by idle timeout or replacement on the next
+  // manifest request.
+  const clearedSession = completion ? sessions.delete(roomKey) : false;
 
   let pendingTriggerId = null;
   const pending = pendingTriggers.get(roomKey);
   if (pending) {
-    const published = otaPublisher.publishOtaCheck(boardId, '1');
+    const published = await otaPublisher.publishOtaCheck(boardId, '1');
     if (published) {
       pendingTriggers.delete(roomKey);
       recentTriggers.set(roomKey, { triggerId: pending.triggerId, at: now, online: true });
@@ -970,7 +1050,7 @@ async function triggerRooms({ roomIds, requestedBy = null }) {
 
     if (online) {
       const triggerId = nextTriggerId(now);
-      const published = otaPublisher.publishOtaCheck(boardId, '1');
+      const published = await otaPublisher.publishOtaCheck(boardId, '1');
       if (!published) {
         throw new OtaServiceError(
           'MQTT broker is not connected; cannot trigger OTA',

@@ -12,6 +12,8 @@
 #   - mosquitto/certs/*       (TLS cert for the broker, from nginx/ssl)
 #   - local-key keyring       (validated; encrypted backup kept outside the repo,
 #                              passphrase in a separate private directory)
+#   - OTA manifest public key (validated when configured; missing is reported
+#                              because OTA uploads fail closed without it)
 # and verifies (but does not create) the nginx TLS certificates, which are
 # populated by the certbot deploy hook. It also re-asserts ownership of the
 # MongoDB data volumes so the broker can run as the unprivileged 999 user.
@@ -102,7 +104,28 @@ else
   log "WARN: nginx/ssl certs missing; the certbot deploy hook must populate them before 'up'"
 fi
 
-# ── 4. Local-key keyring (validate, restore-or-create, encrypted backup) ───
+# ── 4. OTA manifest signing public key (validate if configured) ─────────────
+# Uploads fail closed when this is missing, so absence is safe but reported.
+# When set, reject an invalid key before restarting the stack. Only the derived
+# key id is logged, never the key value.
+OTA_MANIFEST_PUBLIC_KEY="${OTA_MANIFEST_PUBLIC_KEY:-$(get_env OTA_MANIFEST_PUBLIC_KEY)}"
+if [ -z "${OTA_MANIFEST_PUBLIC_KEY}" ]; then
+  log "WARN: OTA_MANIFEST_PUBLIC_KEY is not configured; OTA release uploads will be rejected until it is set in .env"
+else
+  if command -v node >/dev/null 2>&1; then
+    OTA_KEY_ARGS=(node src/scripts/validateOtaPublicKey.js)
+  else
+    OTA_KEY_ARGS=(docker run --rm -v "$ROOT:/app:ro" -w /app -e OTA_MANIFEST_PUBLIC_KEY node:22-alpine node src/scripts/validateOtaPublicKey.js)
+  fi
+  if OTA_KEY_ID=$(OTA_MANIFEST_PUBLIC_KEY="$OTA_MANIFEST_PUBLIC_KEY" "${OTA_KEY_ARGS[@]}" 2>&1); then
+    log "OTA_MANIFEST_PUBLIC_KEY validated (key_id $OTA_KEY_ID)"
+  else
+    log "ERROR: OTA_MANIFEST_PUBLIC_KEY is invalid: $OTA_KEY_ID"
+    exit 1
+  fi
+fi
+
+# ── 5. Local-key keyring (validate, restore-or-create, encrypted backup) ───
 # Never overwrite an existing keyring. Generating a fresh key is allowed only
 # when no MongoDB data volume exists yet; if a volume exists and keys are
 # missing, the helper restores from the encrypted backup or fails the deploy
@@ -160,7 +183,7 @@ fi
 log "local-key keyring validated; encrypted backup in $LOCAL_KEY_CONFIG_DIR; passphrase in separate directory $LOCAL_KEY_PASSPHRASE_DIR"
 log "WARN: keep an off-host copy of the encrypted backup and store its passphrase separately"
 
-# ── 5. MongoDB data-volume ownership (non-root runtime) ─────────────────────
+# ── 6. MongoDB data-volume ownership (non-root runtime) ─────────────────────
 # docker-compose runs mongod as uid:gid 999:999. Existing volumes are already
 # 999-owned; this makes a freshly created volume safe on a clean host too. The
 # broker image is reused so no extra pull is required.

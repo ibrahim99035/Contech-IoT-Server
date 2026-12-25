@@ -50,6 +50,11 @@ Live facts that shaped the plan:
 - Swagger `/api-docs` disabled in production/deployment and denied with `404` at
   nginx; OTA admin REST is admin-only and the AdminJS OTA page re-checks admin
   role from the database on every request.
+- OTA delivery hardening: mandatory manifest signature verification
+  (`OTA_MANIFEST_PUBLIC_KEY`, fail-closed when absent), disk-backed chunk reads
+  with mid-transfer file-identity checks, awaited broker PUBACK confirmation for
+  QoS 1 publishes, running-version/downgrade policy enforcement, and session
+  retention across non-completion `diag` messages.
 
 ### P2 — reproducibility + hygiene
 - `scripts/provision-secrets.sh` (idempotent): create `mongodb/keyfile`
@@ -77,6 +82,13 @@ Live facts that shaped the plan:
 - `/admin/dashboard/ota/releases` without a token -> 401; with a non-admin token
   -> 403; `/admin/pages/ota` redirects unauthenticated users to `/admin/login`.
 - OTA release volume mounted at `/app/ota-releases`.
+- OTA release uploads require a valid `OTA_MANIFEST_PUBLIC_KEY`; missing key
+  fails closed with `503` and malformed key fails with `500`. `provision-secrets.sh`
+  validates a configured key on deploy and warns when absent.
+- OTA delivery reads image chunks from disk per request (no per-room full image
+  buffer), waits for MQTT QoS 1 broker confirmation, enforces running-version /
+  downgrade policy, and only clears a transfer session on matching completion
+  `diag` or idle timeout.
 - `docker stats` within caps over 24h; `certbot renew --dry-run` passes.
 - Certbot hooks installed from `scripts/certbot-hooks/`; obsolete
   `/etc/letsencrypt/renewal-hooks/deploy/copy-to-nginx.sh` absent; renewal

@@ -61,6 +61,28 @@ function resolveReleaseDir(storageKey) {
   return { root, dir };
 }
 
+function imageIdentityFromStats(stats) {
+  return {
+    size: Number(stats.size),
+    mtimeNs: String(stats.mtimeNs),
+    ctimeNs: String(stats.ctimeNs),
+    ino: String(stats.ino),
+    dev: String(stats.dev)
+  };
+}
+
+function sameImageIdentity(left, right) {
+  return Boolean(
+    left
+      && right
+      && left.size === right.size
+      && left.mtimeNs === right.mtimeNs
+      && left.ctimeNs === right.ctimeNs
+      && left.ino === right.ino
+      && left.dev === right.dev
+  );
+}
+
 function writeFileSynced(filePath, data, mode = 0o640) {
   const fd = fs.openSync(filePath, 'w', mode);
   try {
@@ -146,14 +168,24 @@ async function readReleaseFiles(storageKey) {
  * Load a release's files and verify them against both the stored database
  * metadata and the manifest/image contents. Throws OTA_RELEASE_CORRUPTED on
  * any mismatch, missing file or hash failure.
+ *
+ * The image buffer is temporary verification data only; callers must keep the
+ * returned `imageIdentity` and read chunks from disk with
+ * `readReleaseImageChunk` instead of retaining the full image in memory.
  * @param {object} release release document or lean object
- * @returns {Promise<{manifest: object, manifestBuffer: Buffer, imageBuffer: Buffer}>}
+ * @returns {Promise<{manifest: object, manifestBuffer: Buffer, imageBuffer: Buffer, imageIdentity: object}>}
  */
 async function loadVerifiedRelease(release) {
   if (!release || !release.storage_key) {
     throw new OtaStorageError('OTA release has no storage key', 'OTA_RELEASE_CORRUPTED');
   }
-  const { manifestBuffer, imageBuffer } = await readReleaseFiles(release.storage_key);
+  const { dir } = resolveReleaseDir(release.storage_key);
+  let manifestBuffer;
+  try {
+    manifestBuffer = await fs.promises.readFile(path.join(dir, 'manifest.bin'));
+  } catch (error) {
+    throw new OtaStorageError(`OTA release manifest is unreadable: ${error.message}`, 'OTA_RELEASE_CORRUPTED');
+  }
 
   if (manifestBuffer.length !== MANIFEST_LEN) {
     throw new OtaStorageError('Stored OTA manifest is not 120 bytes', 'OTA_RELEASE_CORRUPTED');
@@ -182,8 +214,29 @@ async function loadVerifiedRelease(release) {
     manifest.size <= 0
     || manifest.size > MAX_IMAGE_SIZE
     || manifest.size % 4 !== 0
-    || imageBuffer.length !== manifest.size
   ) {
+    throw new OtaStorageError('Stored OTA image length does not match the manifest', 'OTA_RELEASE_CORRUPTED');
+  }
+
+  let handle = null;
+  let imageBuffer;
+  let imageIdentity;
+  try {
+    handle = await fs.promises.open(path.join(dir, 'image.bin'), 'r');
+    const stats = await handle.stat({ bigint: true });
+    if (!stats.isFile() || Number(stats.size) !== manifest.size) {
+      throw new OtaStorageError('Stored OTA image length does not match the manifest', 'OTA_RELEASE_CORRUPTED');
+    }
+    imageIdentity = imageIdentityFromStats(stats);
+    imageBuffer = await handle.readFile();
+  } catch (error) {
+    if (error instanceof OtaStorageError) throw error;
+    throw new OtaStorageError(`OTA release image is unreadable: ${error.message}`, 'OTA_RELEASE_CORRUPTED');
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+  }
+
+  if (imageBuffer.length !== manifest.size) {
     throw new OtaStorageError('Stored OTA image length does not match the manifest', 'OTA_RELEASE_CORRUPTED');
   }
 
@@ -191,7 +244,59 @@ async function loadVerifiedRelease(release) {
     throw new OtaStorageError('Stored OTA image no longer matches its manifest SHA-256', 'OTA_RELEASE_CORRUPTED');
   }
 
-  return { manifest, manifestBuffer, imageBuffer };
+  return { manifest, manifestBuffer, imageBuffer, imageIdentity };
+}
+
+/**
+ * Read one image range from disk for an active transfer session. The file's
+ * stat identity must match the identity captured when the release was
+ * verified, so a tampered/replaced/unreadable file is refused mid-transfer.
+ * @param {string} storageKey
+ * @param {{offset: number, length: number, expectedIdentity: object}} input
+ * @returns {Promise<Buffer>}
+ */
+async function readReleaseImageChunk(storageKey, { offset, length, expectedIdentity }) {
+  if (
+    !Number.isInteger(offset)
+    || offset < 0
+    || !Number.isInteger(length)
+    || length <= 0
+    || !expectedIdentity
+  ) {
+    throw new OtaStorageError('Invalid OTA image chunk request', 'OTA_RELEASE_CORRUPTED');
+  }
+  const { dir } = resolveReleaseDir(storageKey);
+  let handle = null;
+  try {
+    handle = await fs.promises.open(path.join(dir, 'image.bin'), 'r');
+    const stats = await handle.stat({ bigint: true });
+    if (!stats.isFile()) {
+      throw new OtaStorageError('Stored OTA image is not a regular file', 'OTA_RELEASE_CORRUPTED');
+    }
+    const identity = imageIdentityFromStats(stats);
+    if (!sameImageIdentity(identity, expectedIdentity)) {
+      throw new OtaStorageError('Stored OTA image changed during transfer', 'OTA_RELEASE_CORRUPTED');
+    }
+    if (offset + length > identity.size) {
+      throw new OtaStorageError('OTA chunk range is outside the stored image', 'OTA_RELEASE_CORRUPTED');
+    }
+    const buffer = Buffer.alloc(length);
+    let total = 0;
+    while (total < length) {
+      const { bytesRead } = await handle.read(buffer, total, length - total, offset + total);
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+    }
+    if (total !== length) {
+      throw new OtaStorageError('Stored OTA image is truncated', 'OTA_RELEASE_CORRUPTED');
+    }
+    return buffer;
+  } catch (error) {
+    if (error instanceof OtaStorageError) throw error;
+    throw new OtaStorageError(`OTA release image is unreadable: ${error.message}`, 'OTA_RELEASE_CORRUPTED');
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+  }
 }
 
 module.exports = {
@@ -202,5 +307,6 @@ module.exports = {
   writeReleaseFiles,
   removeReleaseFiles,
   readReleaseFiles,
-  loadVerifiedRelease
+  loadVerifiedRelease,
+  readReleaseImageChunk
 };

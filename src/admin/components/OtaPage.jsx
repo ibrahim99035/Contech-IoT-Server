@@ -587,6 +587,12 @@ const OtaPage = () => {
                       {' · '}received {formatDate(observation.lastDiag.receivedAt)}
                     </Text>
                   ) : null}
+                  {observation.lastSkip ? (
+                    <Text color="grey60" style={{ fontSize: 11 }}>
+                      skipped: {observation.lastSkip.reason} · release {observation.lastSkip.release_version}
+                      {' '}vs running {observation.lastSkip.running_version}
+                    </Text>
+                  ) : null}
                   {observation.lastServed ? (
                     <Text color="grey60" style={{ fontSize: 11 }}>
                       served: {observation.lastServed.version} slot {observation.lastServed.slot}
