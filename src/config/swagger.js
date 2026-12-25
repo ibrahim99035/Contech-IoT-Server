@@ -110,10 +110,27 @@ const options = {
 const swaggerSpec = swaggerJsdoc(options);
 
 /**
- * Setup Swagger UI and JSON spec endpoints on Express app
+ * Public API documentation is a development aid, not a production surface.
+ * It is disabled by default in production/deployment and can be overridden
+ * explicitly with API_DOCS_ENABLED=true|false.
+ */
+function isApiDocsEnabled() {
+  const explicit = String(process.env.API_DOCS_ENABLED ?? '').trim().toLowerCase();
+  if (explicit) {
+    return explicit === '1' || explicit === 'true' || explicit === 'yes' || explicit === 'on';
+  }
+  const nodeEnv = String(process.env.NODE_ENV || '').trim().toLowerCase();
+  return nodeEnv !== 'production' && nodeEnv !== 'deployment';
+}
+
+/**
+ * Setup Swagger UI and JSON spec endpoints on Express app.
+ * Returns false when documentation is disabled for this environment.
  * @param {import('express').Application} app
  */
 function setupSwagger(app) {
+  if (!isApiDocsEnabled()) return false;
+
   // Raw OpenAPI spec in JSON.
   // MUST be registered before the UI mount: `swaggerUi.setup` responds to every
   // request on its prefix, so a later `app.get('/api-docs/json')` is dead code
@@ -128,6 +145,9 @@ function setupSwagger(app) {
     customCss: '.swagger-ui .topbar { display: none }',
     customSiteTitle: 'Contech IoT — API Documentation'
   }));
+  return true;
 }
+
+setupSwagger.isApiDocsEnabled = isApiDocsEnabled;
 
 module.exports = setupSwagger;

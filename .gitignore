@@ -51,3 +51,6 @@ mosquitto/logs/
 
 # Compiled Mosquitto plugin (built inside the Docker image)
 mosquitto/plugins/*.so
+
+# OTA release binaries (runtime persistent volume)
+/ota-releases/

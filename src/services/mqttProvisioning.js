@@ -208,14 +208,38 @@ function buildBoardAcls(roomId, espId) {
   const boardId = String(espId || `esp_${roomId}` || '').trim();
   if (!boardId) return [];
   const acls = [];
-  const topic = `home-automation/esp/${boardId}/#`;
-  for (const acltype of ['publishClientSend', 'publishClientReceive', 'subscribePattern']) {
-    acls.push({ acltype, topic, allow: true, priority: 0 });
+  const own = `home-automation/esp/${boardId}`;
+
+  // Explicit publish allow-list: the legacy board topics plus the two OTA
+  // inbound topics. The board cannot publish ota/check or ota/res/* (those are
+  // server-to-board only).
+  const publishTopics = [
+    `${own}/auth`,
+    `${own}/compact-state`,
+    `${own}/disconnect`,
+    `${own}/status`,
+    `${own}/ota/req`,
+    `${own}/diag`
+  ];
+  for (const topic of publishTopics) {
+    acls.push({ acltype: 'publishClientSend', topic, allow: true, priority: 0 });
   }
 
-  const roomTopic = `home-automation/esp/room/${roomId}/#`;
-  for (const acltype of ['publishClientReceive', 'subscribePattern']) {
-    acls.push({ acltype, topic: roomTopic, allow: true, priority: 0 });
+  // Explicit receive/subscribe allow-list: legacy responses, the three OTA
+  // board-bound topics, and the room command topics. The board cannot
+  // subscribe to ota/req or diag, and cannot see another board's OTA topics.
+  const receiveTopics = [
+    `${own}/auth/response`,
+    `${own}/compact-state/response`,
+    `${own}/ota/check`,
+    `${own}/ota/res/manifest`,
+    `${own}/ota/res/chunk`,
+    `home-automation/esp/room/${roomId}/#`
+  ];
+  for (const topic of receiveTopics) {
+    for (const acltype of ['publishClientReceive', 'subscribePattern']) {
+      acls.push({ acltype, topic, allow: true, priority: 0 });
+    }
   }
 
   return acls;

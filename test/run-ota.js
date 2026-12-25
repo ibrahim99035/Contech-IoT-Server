@@ -1,0 +1,1251 @@
+/**
+ * OTA server integration and protocol suite.
+ *
+ * Covers:
+ *   - 18-byte request frame parsing (valid + wrong magic/length/type/slot)
+ *   - 120-byte manifest parsing and ECDSA P-256 signature verification
+ *   - admin-only upload/list/get/delete with strict JSON/manifest/bin checks
+ *   - newest release selection per (hw_rev, slot), slot isolation, fallback
+ *   - chunk offset arithmetic, short last chunk, max_len capping, byte fidelity
+ *   - corrupted binary refusal
+ *   - online trigger, offline pending trigger replayed once on diag
+ *   - duplicate-trigger cooldown and duplicate manifest/check idempotence
+ *   - session idle timeout and diag-based completion observation
+ *   - board ACL publish/subscribe boundaries and QoS 1 / retain=false publishes
+ *
+ * Usage: npm run test:ota
+ */
+
+'use strict';
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const http = require('http');
+const crypto = require('crypto');
+const jwt = require('jsonwebtoken');
+
+const PORT = 5105;
+const MONGO = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27019/contech_ota_test';
+const PASSWORD = 'TestPass123!';
+const OTA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'contech-ota-test-'));
+
+process.env.MONGODB_URI = MONGO;
+process.env.JWT_SECRET = 'ota_test_secret';
+process.env.PORT = String(PORT);
+process.env.NODE_ENV = 'test';
+process.env.SCHEDULER_ENABLED = 'false';
+process.env.MQTT_ENABLED = 'false';
+process.env.ROOM_SECRET_GENERATION_ENABLED = 'false';
+process.env.OTA_RELEASES_DIR = OTA_DIR;
+delete process.env.OTA_MANIFEST_PUBLIC_KEY;
+delete process.env.OTA_SESSION_IDLE_TIMEOUT_MS;
+delete process.env.OTA_TRIGGER_COOLDOWN_MS;
+
+const { startServer, stopServer } = require('./lib/bootstrap');
+const { request } = require('./lib/httpClient');
+const User = require('../src/models/User');
+const Apartment = require('../src/models/Apartment');
+const Room = require('../src/models/Room');
+const OtaRelease = require('../src/models/OtaRelease');
+const { context, roomEspConnections } = require('../src/mqtt/context');
+const { handleMessage } = require('../src/mqtt/messageRouter');
+const { SUBSCRIPTIONS } = require('../src/mqtt/topics');
+const { buildBoardAcls } = require('../src/services/mqttProvisioning');
+const otaService = require('../src/services/otaService');
+const protocol = require('../src/services/otaProtocol');
+const swaggerSetup = require('../src/config/swagger');
+
+let passed = 0;
+let failed = 0;
+const results = [];
+
+function record(name, ok, detail = '') {
+  if (ok) passed += 1;
+  else failed += 1;
+  results.push(`${ok ? '✅' : '❌'} [${name}] ${detail}`.trim());
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function makeImage(size, seed = 7) {
+  const buffer = Buffer.alloc(size);
+  for (let i = 0; i < size; i += 1) {
+    buffer[i] = (i * 31 + seed) & 0xff;
+  }
+  return buffer;
+}
+
+function rawRequest(method, requestPath, bodyBuffer, token, extraHeaders = {}) {
+  return new Promise((resolve, reject) => {
+    const headers = {
+      ...extraHeaders,
+      'Content-Length': bodyBuffer ? bodyBuffer.length : 0,
+      Connection: 'close'
+    };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const req = http.request(
+      { hostname: '127.0.0.1', port: PORT, path: requestPath, method, headers },
+      (res) => {
+        let text = '';
+        res.on('data', (chunk) => { text += chunk; });
+        res.on('end', () => {
+          let body = text;
+          try { body = JSON.parse(text); } catch { /* leave text */ }
+          resolve({ statusCode: res.statusCode, body, headers: res.headers });
+        });
+      }
+    );
+    req.on('error', reject);
+    if (bodyBuffer && bodyBuffer.length) req.write(bodyBuffer);
+    req.end();
+  });
+}
+
+function buildMultipart(files) {
+  const boundary = `----contechota${crypto.randomBytes(8).toString('hex')}`;
+  const chunks = [];
+  for (const file of files) {
+    chunks.push(Buffer.from(
+      `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="${file.field || 'files'}"; filename="${file.originalname}"\r\n` +
+      'Content-Type: application/octet-stream\r\n\r\n'
+    ));
+    chunks.push(Buffer.isBuffer(file.buffer) ? file.buffer : Buffer.from(file.buffer));
+    chunks.push(Buffer.from('\r\n'));
+  }
+  chunks.push(Buffer.from(`--${boundary}--\r\n`));
+  return {
+    buffer: Buffer.concat(chunks),
+    headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` }
+  };
+}
+
+async function uploadFiles(files, token) {
+  const multipart = buildMultipart(files);
+  return rawRequest('POST', '/admin/dashboard/ota/releases', multipart.buffer, token, multipart.headers);
+}
+
+function derivePublicPoint(publicKey) {
+  const jwk = publicKey.export({ format: 'jwk' });
+  return Buffer.concat([
+    Buffer.from([0x04]),
+    Buffer.from(jwk.x, 'base64url'),
+    Buffer.from(jwk.y, 'base64url')
+  ]);
+}
+
+function makeKeyPair() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const point = derivePublicPoint(publicKey);
+  const derived = protocol.deriveKeyIdFromPoint(point);
+  const pem = publicKey.export({ type: 'spki', format: 'pem' });
+  return { publicKey, privateKey, point, keyId: derived.keyId, keyIdHex: derived.keyIdHex, pem };
+}
+
+function buildManifestBuffer({
+  hwRev = 1,
+  flags = 0,
+  versionPacked,
+  image,
+  keyId,
+  privateKey,
+  corruptSignature = false
+}) {
+  const prefix = Buffer.alloc(56);
+  Buffer.from('CTOTAM1\0', 'ascii').copy(prefix, 0);
+  prefix.writeUInt32LE(keyId >>> 0, 8);
+  prefix.writeUInt16LE(hwRev, 12);
+  prefix.writeUInt16LE(flags, 14);
+  prefix.writeUInt32LE(versionPacked >>> 0, 16);
+  prefix.writeUInt32LE(image.length, 20);
+  crypto.createHash('sha256').update(image).digest().copy(prefix, 24);
+  let signature;
+  if (privateKey) {
+    signature = crypto.sign('sha256', prefix, {
+      key: privateKey,
+      dsaEncoding: 'ieee-p1363'
+    });
+  } else {
+    signature = Buffer.alloc(64, 0);
+  }
+  if (signature.length !== 64) {
+    throw new Error(`unexpected signature length ${signature.length}`);
+  }
+  if (corruptSignature) {
+    signature = Buffer.from(signature);
+    signature[0] ^= 0xff;
+  }
+  return Buffer.concat([prefix, signature]);
+}
+
+function makeRelease({
+  baseName = 'fw',
+  slot = 'A',
+  jsonSlot = slot,
+  version = { major: 2, minor: 0, patch: 3 },
+  hwRev = 1,
+  flags = 0,
+  image = makeImage(4100),
+  keyPair,
+  keyIdOverride = null,
+  privateKeyOverride = null,
+  corruptSignature = false,
+  jsonOverrides = {},
+  jsonOmit = [],
+  manifestBufferOverride = null,
+  manifestNameOverride = null,
+  binNameOverride = null,
+  jsonNameOverride = null
+}) {
+  const versionPacked = protocol.packVersion(version.major, version.minor, version.patch);
+  const sha256 = crypto.createHash('sha256').update(image).digest('hex');
+  const keyId = keyIdOverride !== null ? keyIdOverride : keyPair.keyId;
+  const manifest = manifestBufferOverride || buildManifestBuffer({
+    hwRev,
+    flags,
+    versionPacked,
+    image,
+    keyId,
+    privateKey: privateKeyOverride || keyPair.privateKey,
+    corruptSignature
+  });
+  const metadata = {
+    hw_rev: hwRev,
+    slot: jsonSlot,
+    version_packed: versionPacked,
+    size: image.length,
+    sha256,
+    key_id: protocol.keyIdToHex(keyId),
+    extra_unknown_field: 'ignored',
+    ...jsonOverrides
+  };
+  for (const field of jsonOmit) delete metadata[field];
+  return {
+    baseName,
+    slot,
+    versionPacked,
+    image,
+    manifest,
+    metadata,
+    files: [
+      { field: 'bin', originalname: binNameOverride || `${baseName}.bin`, buffer: image },
+      { field: 'manifest', originalname: manifestNameOverride || `${baseName}.manifest`, buffer: manifest },
+      { field: 'json', originalname: jsonNameOverride || `${baseName}.json`, buffer: Buffer.from(JSON.stringify(metadata)) }
+    ]
+  };
+}
+
+function makeManifestFrame({ slot = 0, hwRev = 1, versionPacked = 0x02000002 } = {}) {
+  const frame = Buffer.alloc(18);
+  Buffer.from('CTR1', 'ascii').copy(frame, 0);
+  frame.writeUInt8(1, 4);
+  frame.writeUInt8(slot, 5);
+  frame.writeUInt16LE(hwRev, 6);
+  frame.writeUInt32LE(versionPacked >>> 0, 8);
+  frame.writeUInt32LE(0, 12);
+  frame.writeUInt16LE(0, 16);
+  return frame;
+}
+
+function makeChunkFrame({ slot = 0, hwRev = 1, versionPacked = 0x02000002, offset = 0, maxLen = 1024 } = {}) {
+  const frame = Buffer.alloc(18);
+  Buffer.from('CTR1', 'ascii').copy(frame, 0);
+  frame.writeUInt8(2, 4);
+  frame.writeUInt8(slot, 5);
+  frame.writeUInt16LE(hwRev, 6);
+  frame.writeUInt32LE(versionPacked >>> 0, 8);
+  frame.writeUInt32LE(offset >>> 0, 12);
+  frame.writeUInt16LE(maxLen, 16);
+  return frame;
+}
+
+const published = [];
+
+function installFakeBroker() {
+  context.client = {
+    connected: true,
+    publish(topic, payload, options, callback) {
+      const buffer = Buffer.isBuffer(payload) ? Buffer.from(payload) : Buffer.from(String(payload));
+      published.push({ topic, payload: buffer, options: options || {} });
+      if (typeof callback === 'function') callback(null);
+      return true;
+    }
+  };
+}
+
+function clearPublished() {
+  published.length = 0;
+}
+
+function publishedFor(topic) {
+  return published.filter((entry) => entry.topic === topic);
+}
+
+function boardTopic(boardId, suffix) {
+  return `home-automation/esp/${boardId}/${suffix}`;
+}
+
+async function inject(topic, payload) {
+  await handleMessage(topic, Buffer.isBuffer(payload) ? payload : Buffer.from(payload));
+}
+
+async function main() {
+  await startServer({ httpPort: PORT, mongoUri: MONGO });
+  installFakeBroker();
+
+  await Promise.all([
+    User.deleteMany({}),
+    Apartment.deleteMany({}),
+    Room.deleteMany({}),
+    OtaRelease.deleteMany({})
+  ]);
+  otaService.resetOtaState();
+  roomEspConnections.clear();
+
+  const admin = await User.create({
+    name: 'OTA Admin',
+    email: 'ota-admin@test.com',
+    password: PASSWORD,
+    role: 'admin',
+    active: true
+  });
+  const customer = await User.create({
+    name: 'OTA Customer',
+    email: 'ota-customer@test.com',
+    password: PASSWORD,
+    role: 'customer',
+    active: true
+  });
+  const apartment = await Apartment.create({
+    name: 'OTA Apartment',
+    creator: customer._id
+  });
+  const roomA = await Room.create({
+    name: 'OTA Room A',
+    type: 'other',
+    creator: customer._id,
+    apartment: apartment._id,
+    users: [customer._id]
+  });
+  const roomB = await Room.create({
+    name: 'OTA Room B',
+    type: 'other',
+    creator: customer._id,
+    apartment: apartment._id,
+    users: [customer._id],
+    esp_id: 'custom-ota-board-b'
+  });
+  const roomC = await Room.create({
+    name: 'OTA Room C',
+    type: 'other',
+    creator: customer._id,
+    apartment: apartment._id,
+    users: [customer._id]
+  });
+  const roomD = await Room.create({
+    name: 'OTA Room D',
+    type: 'other',
+    creator: customer._id,
+    apartment: apartment._id,
+    users: [customer._id]
+  });
+
+  const adminToken = jwt.sign({ id: admin._id.toString(), role: 'admin' }, process.env.JWT_SECRET, { expiresIn: '1h' });
+  const customerToken = jwt.sign({ id: customer._id.toString(), role: 'customer' }, process.env.JWT_SECRET, { expiresIn: '1h' });
+
+  const keyPair = makeKeyPair();
+
+  // ── 1. Protocol codec ────────────────────────────────────────────────────
+  const workedRequest = Buffer.from('435452310101010002000002000000000000', 'hex');
+  const parsedWorked = protocol.parseRequestFrame(workedRequest);
+  record('worked example 18-byte request parses',
+    workedRequest.length === 18
+      && parsedWorked.valid
+      && parsedWorked.type === 1
+      && parsedWorked.slot === 1
+      && parsedWorked.slotLabel === 'B'
+      && parsedWorked.hwRev === 1
+      && parsedWorked.version === 0x02000002
+      && parsedWorked.offset === 0
+      && parsedWorked.maxLen === 0);
+
+  const badMagic = Buffer.from(workedRequest);
+  badMagic[0] = 0x58;
+  record('wrong request magic, length, type and slot are invalid',
+    !protocol.parseRequestFrame(badMagic).valid
+      && !protocol.parseRequestFrame(workedRequest.subarray(0, 17)).valid
+      && !protocol.parseRequestFrame(Buffer.concat([workedRequest, Buffer.from([0])])).valid
+      && !(() => { const b = Buffer.from(workedRequest); b[4] = 3; return protocol.parseRequestFrame(b).valid; })()
+      && !(() => { const b = Buffer.from(workedRequest); b[5] = 2; return protocol.parseRequestFrame(b).valid; })());
+
+  const parsedChunk = protocol.parseRequestFrame(makeChunkFrame({ offset: 1024, maxLen: 768 }));
+  record('chunk request offsets and max_len parse little-endian',
+    parsedChunk.valid
+      && parsedChunk.type === 2
+      && parsedChunk.offset === 1024
+      && parsedChunk.maxLen === 768);
+
+  record('packed version helpers match the firmware format',
+    protocol.packVersion(2, 0, 3) === 0x02000003
+      && protocol.formatVersion(0x02000003) === '2.0.3'
+      && protocol.parseVersionString('2.0.3') === 0x02000003
+      && protocol.parseVersionString('2.0.3.1') === null);
+
+  record('slot and key id canonical forms parse strictly',
+    protocol.parseSlotValue('A') === 0
+      && protocol.parseSlotValue('B') === 1
+      && protocol.parseSlotValue(0) === 0
+      && protocol.parseSlotValue(1) === 1
+      && protocol.parseSlotValue('0') === null
+      && protocol.parseSlotValue('C') === null
+      && protocol.parseKeyId('8c1e8035') === 0x8c1e8035
+      && protocol.parseKeyId(0x8c1e8035) === 0x8c1e8035
+      && protocol.parseKeyId('xyz') === null);
+
+  const exampleImage = makeImage(500848, 3);
+  const exampleManifest = buildManifestBuffer({
+    versionPacked: 0x02000003,
+    image: exampleImage,
+    keyId: 0x8c1e8035,
+    privateKey: keyPair.privateKey
+  });
+  const parsedExampleManifest = protocol.parseManifest(exampleManifest);
+  record('manifest wire layout decodes key_id little-endian and 120-byte structure',
+    exampleManifest.length === 120
+      && exampleManifest.subarray(0, 8).toString('ascii') === 'CTOTAM1\0'
+      && exampleManifest.readUInt32LE(8) === 0x8c1e8035
+      && exampleManifest.subarray(8, 12).toString('hex') === '35801e8c'
+      && parsedExampleManifest.valid
+      && parsedExampleManifest.keyIdHex === '8c1e8035'
+      && parsedExampleManifest.size === 500848
+      && parsedExampleManifest.versionPacked === 0x02000003
+      && parsedExampleManifest.sha256Hex === crypto.createHash('sha256').update(exampleImage).digest('hex'));
+
+  const flagManifest = Buffer.from(exampleManifest);
+  flagManifest.writeUInt16LE(0x0002, 14);
+  record('manifest rejects non-zero unknown flag bits and wrong length',
+    !protocol.parseManifest(flagManifest).valid
+      && !protocol.parseManifest(exampleManifest.subarray(0, 119)).valid
+      && !protocol.parseManifest(Buffer.concat([exampleManifest, Buffer.from([0])])).valid);
+
+  const chunkPayload = protocol.buildChunkPayload(2048, Buffer.from([1, 2, 3, 4]));
+  const parsedChunkPayload = protocol.parseChunkPayload(chunkPayload);
+  record('chunk payload is 4-byte LE offset followed by image bytes',
+    chunkPayload.length === 8
+      && chunkPayload.readUInt32LE(0) === 2048
+      && parsedChunkPayload.valid
+      && parsedChunkPayload.offset === 2048
+      && parsedChunkPayload.data.equals(Buffer.from([1, 2, 3, 4])));
+
+  record('subscriptions include OTA request and diag topics',
+    SUBSCRIPTIONS.some((entry) => entry.topic === 'home-automation/esp/+/ota/req')
+      && SUBSCRIPTIONS.some((entry) => entry.topic === 'home-automation/esp/+/diag'));
+
+  const savedNodeEnv = process.env.NODE_ENV;
+  const savedApiDocsFlag = process.env.API_DOCS_ENABLED;
+  process.env.NODE_ENV = 'deployment';
+  delete process.env.API_DOCS_ENABLED;
+  const docsDisabledInDeployment = swaggerSetup.isApiDocsEnabled() === false;
+  process.env.NODE_ENV = 'production';
+  const docsDisabledInProduction = swaggerSetup.isApiDocsEnabled() === false;
+  process.env.NODE_ENV = 'test';
+  process.env.API_DOCS_ENABLED = 'false';
+  const docsDisabledByOverride = swaggerSetup.isApiDocsEnabled() === false;
+  process.env.NODE_ENV = savedNodeEnv;
+  if (savedApiDocsFlag === undefined) delete process.env.API_DOCS_ENABLED;
+  else process.env.API_DOCS_ENABLED = savedApiDocsFlag;
+  record('Swagger /api-docs is disabled in deployment/production and by explicit override',
+    docsDisabledInDeployment && docsDisabledInProduction && docsDisabledByOverride);
+
+  // ── 2. Admin auth ────────────────────────────────────────────────────────
+  let response = await request(PORT, 'GET', '/admin/dashboard/ota/releases', null, null);
+  record('OTA admin endpoints require authentication', response.statusCode === 401);
+  response = await request(PORT, 'GET', '/admin/dashboard/ota/releases', null, customerToken);
+  record('OTA admin endpoints reject non-admin users', response.statusCode === 403);
+  response = await request(PORT, 'POST', '/admin/dashboard/ota/trigger', { roomId: roomA._id.toString() }, customerToken);
+  record('OTA trigger rejects non-admin users', response.statusCode === 403);
+  response = await request(PORT, 'GET', '/admin/dashboard/ota/releases', null, adminToken);
+  record('OTA admin can list releases', response.statusCode === 200 && Array.isArray(response.body.data));
+
+  // ── 3. Upload validation ─────────────────────────────────────────────────
+  process.env.OTA_MANIFEST_PUBLIC_KEY = keyPair.pem;
+
+  const releaseA = makeRelease({
+    slot: 'A',
+    version: { major: 2, minor: 0, patch: 3 },
+    image: makeImage(4100, 11),
+    keyPair
+  });
+  response = await uploadFiles(releaseA.files, adminToken);
+  record('valid signed .bin/.manifest/.json upload succeeds',
+    response.statusCode === 201
+      && response.body.success === true
+      && response.body.data.version === '2.0.3'
+      && response.body.data.slot === 'A'
+      && response.body.data.hw_rev === 1
+      && response.body.data.size === 4100
+      && response.body.data.sha256 === releaseA.metadata.sha256
+      && response.body.data.key_id === keyPair.keyIdHex,
+    `status=${response.statusCode} body=${JSON.stringify(response.body).slice(0, 180)}`);
+  const releaseAId = response.body.data && response.body.data.id;
+
+  response = await uploadFiles(releaseA.files, adminToken);
+  record('duplicate (hw_rev, slot, version) upload is rejected with 409', response.statusCode === 409);
+
+  // No release exists for slot B yet: a slot B manifest request must get silence.
+  clearPublished();
+  await inject(
+    boardTopic(roomA.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 1, hwRev: 1, versionPacked: 0x02000002 })
+  );
+  record('no release for exact (hw_rev, slot) produces no response',
+    publishedFor(boardTopic(roomA.esp_id, 'ota/res/manifest')).length === 0);
+
+  // Upload validation failures.
+  response = await uploadFiles([releaseA.files[0], releaseA.files[1]], adminToken);
+  record('upload with missing file is rejected', response.statusCode === 400);
+
+  const mismatchBase = makeRelease({
+    baseName: 'fw',
+    version: { major: 2, minor: 0, patch: 9 },
+    image: makeImage(128, 4),
+    keyPair
+  });
+  mismatchBase.files[2] = { field: 'json', originalname: 'other.json', buffer: mismatchBase.files[2].buffer };
+  response = await uploadFiles(mismatchBase.files, adminToken);
+  record('upload with mismatched base names is rejected', response.statusCode === 400);
+
+  const unsupportedExt = makeRelease({
+    baseName: 'fw',
+    version: { major: 2, minor: 0, patch: 8 },
+    image: makeImage(128, 5),
+    keyPair
+  });
+  unsupportedExt.files[0] = { field: 'bin', originalname: 'fw.elf', buffer: unsupportedExt.files[0].buffer };
+  response = await uploadFiles(unsupportedExt.files, adminToken);
+  record('upload with unsupported extension is rejected', response.statusCode === 400);
+
+  const badMagicRelease = makeRelease({
+    version: { major: 2, minor: 0, patch: 7 },
+    image: makeImage(128, 6),
+    keyPair
+  });
+  badMagicRelease.files[1].buffer = Buffer.alloc(120, 0);
+  response = await uploadFiles(badMagicRelease.files, adminToken);
+  record('upload with malformed manifest magic is rejected', response.statusCode === 400);
+
+  const unalignedImage = makeImage(4101, 7);
+  const unalignedRelease = makeRelease({
+    version: { major: 2, minor: 0, patch: 6 },
+    image: unalignedImage,
+    keyPair,
+    jsonOverrides: { size: unalignedImage.length }
+  });
+  response = await uploadFiles(unalignedRelease.files, adminToken);
+  record('upload with non-multiple-of-4 image size is rejected', response.statusCode === 400);
+
+  const tooBigImage = makeImage(520196, 8);
+  const tooBigRelease = makeRelease({
+    version: { major: 2, minor: 0, patch: 6 },
+    image: tooBigImage,
+    keyPair,
+    jsonOverrides: { size: tooBigImage.length }
+  });
+  response = await uploadFiles(tooBigRelease.files, adminToken);
+  record('upload above 520,192 bytes is rejected', response.statusCode === 400);
+
+  const sizeMismatchRelease = makeRelease({
+    version: { major: 2, minor: 0, patch: 5 },
+    image: makeImage(256, 9),
+    keyPair
+  });
+  sizeMismatchRelease.files[0].buffer = makeImage(260, 9);
+  response = await uploadFiles(sizeMismatchRelease.files, adminToken);
+  record('upload with binary length not matching manifest is rejected', response.statusCode === 400);
+
+  const hashMismatchRelease = makeRelease({
+    version: { major: 2, minor: 0, patch: 5 },
+    image: makeImage(256, 10),
+    keyPair
+  });
+  const tamperedUploadImage = Buffer.from(hashMismatchRelease.image);
+  tamperedUploadImage[0] ^= 0xff;
+  hashMismatchRelease.files[0].buffer = tamperedUploadImage;
+  response = await uploadFiles(hashMismatchRelease.files, adminToken);
+  record('upload whose binary no longer matches manifest SHA-256 is rejected',
+    response.statusCode === 400 && response.body.code === 'OTA_IMAGE_HASH_MISMATCH');
+
+  for (const field of ['hw_rev', 'slot', 'version_packed', 'size', 'sha256', 'key_id']) {
+    const missingFieldRelease = makeRelease({
+      version: { major: 2, minor: 0, patch: 4 },
+      image: makeImage(64, 12),
+      keyPair,
+      jsonOmit: [field]
+    });
+    response = await uploadFiles(missingFieldRelease.files, adminToken);
+    record(`upload missing critical JSON field ${field} is rejected`, response.statusCode === 400);
+  }
+
+  const metadataMismatchCases = [
+    ['hw_rev', { hw_rev: 1 }, { hw_rev: 2 }],
+    ['version_packed', { version_packed: 0x02000004 }, { version_packed: 0x02000005 }],
+    ['size', { size: 64 }, { size: 68 }],
+    ['sha256', { sha256: '0'.repeat(64) }, { sha256: '1'.repeat(64) }],
+    ['key_id', { key_id: keyPair.keyIdHex }, { key_id: '00000000' }]
+  ];
+  for (const [label, baseOverrides, badOverrides] of metadataMismatchCases) {
+    const mismatchRelease = makeRelease({
+      version: { major: 2, minor: 0, patch: 4 },
+      image: makeImage(64, 13),
+      keyPair,
+      jsonOverrides: baseOverrides
+    });
+    const badMeta = { ...mismatchRelease.metadata, ...badOverrides };
+    mismatchRelease.files[2].buffer = Buffer.from(JSON.stringify(badMeta));
+    response = await uploadFiles(mismatchRelease.files, adminToken);
+    record(`upload with mismatched JSON ${label} is rejected`, response.statusCode === 400);
+  }
+
+  const wrongHwRelease = makeRelease({
+    version: { major: 2, minor: 0, patch: 4 },
+    image: makeImage(64, 14),
+    keyPair,
+    hwRev: 2
+  });
+  response = await uploadFiles(wrongHwRelease.files, adminToken);
+  record('upload with unsupported hw_rev is rejected', response.statusCode === 400);
+
+  const badFlagsRelease = makeRelease({
+    version: { major: 2, minor: 0, patch: 4 },
+    image: makeImage(64, 15),
+    keyPair,
+    flags: 0x0002
+  });
+  response = await uploadFiles(badFlagsRelease.files, adminToken);
+  record('upload with unknown manifest flag bits is rejected', response.statusCode === 400);
+
+  const badSignatureRelease = makeRelease({
+    version: { major: 2, minor: 0, patch: 4 },
+    image: makeImage(64, 16),
+    keyPair,
+    corruptSignature: true
+  });
+  response = await uploadFiles(badSignatureRelease.files, adminToken);
+  record('upload with invalid manifest signature is rejected when public key configured',
+    response.statusCode === 400 && response.body.code === 'OTA_SIGNATURE_INVALID');
+
+  const wrongKeyRelease = makeRelease({
+    version: { major: 2, minor: 0, patch: 4 },
+    image: makeImage(64, 17),
+    keyPair,
+    keyIdOverride: 0x11223344
+  });
+  response = await uploadFiles(wrongKeyRelease.files, adminToken);
+  record('upload whose key_id differs from configured public key is rejected',
+    response.statusCode === 400 && response.body.code === 'OTA_SIGNATURE_INVALID');
+
+  // Numeric key_id and numeric slot accepted, unknown fields ignored; and when
+  // no public key is configured, an unverified signature is not rejected.
+  delete process.env.OTA_MANIFEST_PUBLIC_KEY;
+  const unsignedRelease = makeRelease({
+    baseName: 'unsigned',
+    slot: 0,
+    jsonSlot: 0,
+    version: { major: 2, minor: 0, patch: 1 },
+    image: makeImage(256, 18),
+    keyPair,
+    keyIdOverride: keyPair.keyId,
+    jsonOverrides: { key_id: keyPair.keyId }
+  });
+  unsignedRelease.files[1].buffer = buildManifestBuffer({
+    versionPacked: unsignedRelease.versionPacked,
+    image: unsignedRelease.image,
+    keyId: keyPair.keyId,
+    privateKey: null
+  });
+  response = await uploadFiles(unsignedRelease.files, adminToken);
+  record('upload accepts uint32 key_id, numeric slot and unknown metadata fields',
+    response.statusCode === 201 && response.body.data.key_id === keyPair.keyIdHex,
+    `status=${response.statusCode} body=${JSON.stringify(response.body).slice(0, 180)}`);
+  const unsignedId = response.body.data && response.body.data.id;
+  if (unsignedId) {
+    response = await request(PORT, 'DELETE', `/admin/dashboard/ota/releases/${unsignedId}`, null, adminToken);
+    record('admin can delete an uploaded release', response.statusCode === 200);
+    response = await request(PORT, 'GET', `/admin/dashboard/ota/releases/${unsignedId}`, null, adminToken);
+    record('deleted release is no longer returned', response.statusCode === 404);
+  }
+
+  // Re-enable key verification for remaining valid uploads.
+  process.env.OTA_MANIFEST_PUBLIC_KEY = keyPair.pem;
+
+  // Upload slot B release (different size) and an older A release for fallback.
+  const releaseB = makeRelease({
+    baseName: 'fw-b',
+    slot: 'B',
+    version: { major: 2, minor: 0, patch: 4 },
+    image: makeImage(2600, 21),
+    keyPair
+  });
+  response = await uploadFiles(releaseB.files, adminToken);
+  record('slot B release upload succeeds', response.statusCode === 201 && response.body.data.slot === 'B');
+  const releaseBId = response.body.data && response.body.data.id;
+
+  const releaseAOld = makeRelease({
+    baseName: 'fw-a-old',
+    slot: 'A',
+    version: { major: 2, minor: 0, patch: 2 },
+    image: makeImage(132, 22),
+    keyPair
+  });
+  response = await uploadFiles(releaseAOld.files, adminToken);
+  record('older slot A release upload succeeds for fallback selection', response.statusCode === 201);
+  const releaseAOldId = response.body.data && response.body.data.id;
+
+  response = await request(PORT, 'GET', '/admin/dashboard/ota/releases?slot=B', null, adminToken);
+  record('release list filters by slot', response.statusCode === 200 && response.body.data.length === 1
+    && response.body.data[0].id === releaseBId);
+
+  // ── 4. Slot selection, manifest answer and signature verification ────────
+  clearPublished();
+  await inject(
+    boardTopic(roomA.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 0, hwRev: 1, versionPacked: 0x02000002 })
+  );
+  const manifestPublishesA = publishedFor(boardTopic(roomA.esp_id, 'ota/res/manifest'));
+  const servedManifestA = manifestPublishesA[0] && manifestPublishesA[0].payload;
+  record('slot A manifest request receives the exact 120-byte slot A manifest',
+    manifestPublishesA.length === 1
+      && servedManifestA.length === 120
+      && servedManifestA.equals(releaseA.manifest)
+      && manifestPublishesA[0].options.qos === 1
+      && manifestPublishesA[0].options.retain === false);
+
+  const parsedServedA = protocol.parseManifest(servedManifestA);
+  record('served manifest ECDSA P-256 signature verifies against the public key',
+    parsedServedA.valid
+      && protocol.verifyManifestSignature(parsedServedA, protocol.loadOtaPublicKey()));
+
+  clearPublished();
+  await inject(
+    boardTopic(roomA.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 1, hwRev: 1, versionPacked: 0x02000002 })
+  );
+  const manifestPublishesB = publishedFor(boardTopic(roomA.esp_id, 'ota/res/manifest'));
+  record('slot B request is answered with the slot B manifest, not slot A',
+    manifestPublishesB.length === 1
+      && manifestPublishesB[0].payload.equals(releaseB.manifest)
+      && !manifestPublishesB[0].payload.equals(releaseA.manifest));
+
+  // Custom persisted board id and legacy alias.
+  clearPublished();
+  await inject(
+    boardTopic(roomB.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 1, hwRev: 1, versionPacked: 0x02000002 })
+  );
+  record('custom persisted esp_id resolves room and serves OTA on its own topic tree',
+    publishedFor(boardTopic(roomB.esp_id, 'ota/res/manifest')).length === 1);
+  clearPublished();
+  await inject(
+    boardTopic(`esp_${roomB._id}`, 'ota/req'),
+    makeManifestFrame({ slot: 1, hwRev: 1, versionPacked: 0x02000002 })
+  );
+  record('legacy alias is ignored for a room with a custom esp_id', published.length === 0);
+
+  clearPublished();
+  await inject(
+    boardTopic(roomC.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 0, hwRev: 2, versionPacked: 0x02000002 })
+  );
+  record('unsupported hw_rev request is answered with silence', published.length === 0);
+
+  // Malformed frames ignored silently.
+  clearPublished();
+  const malformedFrames = [];
+  const wrongMagic = makeManifestFrame();
+  wrongMagic[0] = 0x00;
+  malformedFrames.push(wrongMagic);
+  malformedFrames.push(makeManifestFrame().subarray(0, 17));
+  const badType = makeManifestFrame();
+  badType[4] = 9;
+  malformedFrames.push(badType);
+  for (const frame of malformedFrames) {
+    await inject(boardTopic(roomA.esp_id, 'ota/req'), frame);
+  }
+  record('malformed OTA request frames are ignored with no error response', published.length === 0);
+
+  // Duplicate manifest request reuses one session (idempotent manifest retry).
+  clearPublished();
+  otaService.resetOtaState();
+  await inject(
+    boardTopic(roomC.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 0, hwRev: 1, versionPacked: 0x02000002 })
+  );
+  await inject(
+    boardTopic(roomC.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 0, hwRev: 1, versionPacked: 0x02000002 })
+  );
+  const statusAfterDuplicateManifest = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomC._id}`, null, adminToken
+  );
+  const sessionsC = statusAfterDuplicateManifest.body.data.sessions;
+  record('duplicate manifest requests reuse a single active session',
+    publishedFor(boardTopic(roomC.esp_id, 'ota/res/manifest')).length === 2
+      && sessionsC.length === 1
+      && sessionsC[0].manifestRequests === 2);
+
+  // ── 5. Chunk arithmetic and byte fidelity ────────────────────────────────
+  // Start a fresh session on roomA for slot A.
+  clearPublished();
+  await inject(
+    boardTopic(roomA.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 0, hwRev: 1, versionPacked: 0x02000002 })
+  );
+  const chunks = [];
+  for (let offset = 0; offset < releaseA.image.length; offset += 1024) {
+    clearPublished();
+    await inject(
+      boardTopic(roomA.esp_id, 'ota/req'),
+      makeChunkFrame({ slot: 0, hwRev: 1, offset, maxLen: 1024 })
+    );
+    const chunkPublishes = publishedFor(boardTopic(roomA.esp_id, 'ota/res/chunk'));
+    if (chunkPublishes.length !== 1) {
+      record(`chunk at offset ${offset} publishes exactly once`, false, `count=${chunkPublishes.length}`);
+      break;
+    }
+    const entry = chunkPublishes[0];
+    const parsed = protocol.parseChunkPayload(entry.payload);
+    const expectedLength = Math.min(1024, releaseA.image.length - offset);
+    const ok = entry.options.qos === 1
+      && entry.options.retain === false
+      && entry.payload.readUInt32LE(0) === offset
+      && parsed.valid
+      && parsed.offset === offset
+      && parsed.data.length === expectedLength
+      && parsed.data.length <= 1024
+      && parsed.data.equals(releaseA.image.subarray(offset, offset + expectedLength));
+    if (!ok) {
+      record(`chunk at offset ${offset} matches requested offset and bytes`, false);
+    }
+    chunks.push({ offset, data: parsed.valid ? parsed.data : Buffer.alloc(0) });
+  }
+  const assembled = Buffer.concat(chunks.map((chunk) => chunk.data));
+  record('chunk sequence covers the image exactly once with a short last chunk',
+    assembled.length === releaseA.image.length
+      && assembled.equals(releaseA.image)
+      && chunks.length === Math.ceil(releaseA.image.length / 1024)
+      && chunks[chunks.length - 1].data.length === releaseA.image.length % 1024,
+    `chunks=${chunks.length} last=${chunks.length ? chunks[chunks.length - 1].data.length : 0}`);
+  record('concatenated chunks hash to the manifest SHA-256',
+    crypto.createHash('sha256').update(assembled).digest('hex') === parsedServedA.sha256Hex);
+
+  // max_len cap / smaller request / out-of-range / no-session / slot mismatch.
+  clearPublished();
+  await inject(
+    boardTopic(roomA.esp_id, 'ota/req'),
+    makeChunkFrame({ slot: 0, hwRev: 1, offset: 0, maxLen: 512 })
+  );
+  let chunkPub = publishedFor(boardTopic(roomA.esp_id, 'ota/res/chunk'));
+  record('chunk respects a smaller max_len',
+    chunkPub.length === 1
+      && protocol.parseChunkPayload(chunkPub[0].payload).data.length === 512);
+
+  clearPublished();
+  await inject(
+    boardTopic(roomA.esp_id, 'ota/req'),
+    makeChunkFrame({ slot: 0, hwRev: 1, offset: 0, maxLen: 2000 })
+  );
+  chunkPub = publishedFor(boardTopic(roomA.esp_id, 'ota/res/chunk'));
+  record('chunk is capped at 1024 image bytes even if max_len is larger',
+    chunkPub.length === 1
+      && protocol.parseChunkPayload(chunkPub[0].payload).data.length === 1024
+      && chunkPub[0].payload.length <= 1028);
+
+  clearPublished();
+  await inject(
+    boardTopic(roomA.esp_id, 'ota/req'),
+    makeChunkFrame({ slot: 0, hwRev: 1, offset: 0, maxLen: 0 })
+  );
+  record('chunk with max_len 0 is answered with silence', published.length === 0);
+
+  clearPublished();
+  for (const offset of [releaseA.image.length, releaseA.image.length + 4, 0xfffffff0]) {
+    await inject(
+      boardTopic(roomA.esp_id, 'ota/req'),
+      makeChunkFrame({ slot: 0, hwRev: 1, offset, maxLen: 1024 })
+    );
+  }
+  record('chunk requests at or past the end are answered with silence', published.length === 0);
+
+  clearPublished();
+  await inject(
+    boardTopic(roomD.esp_id, 'ota/req'),
+    makeChunkFrame({ slot: 0, hwRev: 1, offset: 0, maxLen: 1024 })
+  );
+  record('chunk request with no active session is answered with silence', published.length === 0);
+
+  clearPublished();
+  await inject(
+    boardTopic(roomA.esp_id, 'ota/req'),
+    makeChunkFrame({ slot: 1, hwRev: 1, offset: 0, maxLen: 1024 })
+  );
+  record('chunk request for a different slot than the active session is ignored', published.length === 0);
+
+  // Verify slot B chunk bytes too (small image, 3 chunks).
+  clearPublished();
+  await inject(
+    boardTopic(roomD.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 1, hwRev: 1, versionPacked: 0x02000002 })
+  );
+  const bChunks = [];
+  for (let offset = 0; offset < releaseB.image.length; offset += 1024) {
+    clearPublished();
+    await inject(
+      boardTopic(roomD.esp_id, 'ota/req'),
+      makeChunkFrame({ slot: 1, hwRev: 1, offset, maxLen: 1024 })
+    );
+    const entry = publishedFor(boardTopic(roomD.esp_id, 'ota/res/chunk'))[0];
+    if (entry) bChunks.push(protocol.parseChunkPayload(entry.payload).data);
+  }
+  record('slot B serves its own binary bytes',
+    Buffer.concat(bChunks).equals(releaseB.image));
+
+  // ── 6. Triggers, cooldown and offline diag replay ────────────────────────
+  clearPublished();
+  otaService.resetOtaState();
+  roomEspConnections.clear();
+  roomEspConnections.set(String(roomA._id), new Set([roomA.esp_id]));
+  response = await request(PORT, 'POST', '/admin/dashboard/ota/trigger', {
+    roomId: roomA._id.toString()
+  }, adminToken);
+  const onlineTrigger = response.body.data && response.body.data.results[0];
+  const checkTopicA = boardTopic(roomA.esp_id, 'ota/check');
+  const firstCheckPublishes = publishedFor(checkTopicA);
+  record('online room trigger publishes check immediately on its effective board topic',
+    response.statusCode === 200
+      && onlineTrigger.status === 'triggered'
+      && onlineTrigger.published === true
+      && firstCheckPublishes.length === 1
+      && firstCheckPublishes[0].options.qos === 1
+      && firstCheckPublishes[0].options.retain === false);
+
+  clearPublished();
+  response = await request(PORT, 'POST', '/admin/dashboard/ota/trigger', {
+    roomId: roomA._id.toString()
+  }, adminToken);
+  const reusedTrigger = response.body.data && response.body.data.results[0];
+  record('duplicate trigger within cooldown reuses the existing trigger and publishes nothing',
+    response.statusCode === 200
+      && reusedTrigger.status === 'reused'
+      && reusedTrigger.triggerId === onlineTrigger.triggerId
+      && publishedFor(checkTopicA).length === 0);
+
+  // Offline room stores one pending trigger; diag replays check once.
+  clearPublished();
+  roomEspConnections.clear();
+  response = await request(PORT, 'POST', '/admin/dashboard/ota/trigger', {
+    roomIds: [roomB._id.toString(), roomA._id.toString(), '64b000000000000000000099']
+  }, adminToken);
+  const batchResults = response.body.data.results;
+  const pendingResultB = batchResults.find((entry) => entry.roomId === roomB._id.toString());
+  const checkTopicB = boardTopic(roomB.esp_id, 'ota/check');
+  record('offline room trigger stores a pending trigger without publishing check',
+    response.statusCode === 200
+      && pendingResultB
+      && pendingResultB.status === 'pending'
+      && pendingResultB.published === false
+      && publishedFor(checkTopicB).length === 0
+      && batchResults.some((entry) => entry.roomId === '64b000000000000000000099' && entry.status === 'not_found'));
+
+  let statusResponse = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomB._id}`, null, adminToken
+  );
+  record('status shows pending offline trigger',
+    statusResponse.statusCode === 200
+      && statusResponse.body.data.pendingTriggers.length === 1
+      && statusResponse.body.data.pendingTriggers[0].triggerId === pendingResultB.triggerId);
+
+  clearPublished();
+  const diagB = { fw: '2.0.2', slot: 'A', hw: 1, ota: 'idle', reset: 'poweron', uptime: 12, rssi: -50 };
+  await inject(boardTopic(roomB.esp_id, 'diag'), JSON.stringify(diagB));
+  const replayed = publishedFor(checkTopicB);
+  record('diag after authentication replays the pending check exactly once',
+    replayed.length === 1
+      && replayed[0].options.qos === 1
+      && replayed[0].options.retain === false);
+
+  clearPublished();
+  await inject(boardTopic(roomB.esp_id, 'diag'), JSON.stringify(diagB));
+  statusResponse = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomB._id}`, null, adminToken
+  );
+  record('second diag does not replay an already consumed pending trigger',
+    publishedFor(checkTopicB).length === 0
+      && statusResponse.body.data.pendingTriggers.length === 0
+      && statusResponse.body.data.observations[0].lastDiag.fw === '2.0.2'
+      && statusResponse.body.data.observations[0].lastDiag.slot === 'A');
+
+  // Duplicate trigger for pending offline room within cooldown is reused.
+  clearPublished();
+  roomEspConnections.clear();
+  response = await request(PORT, 'POST', '/admin/dashboard/ota/trigger', {
+    roomId: roomC._id.toString()
+  }, adminToken);
+  const pendingC = response.body.data.results[0];
+  response = await request(PORT, 'POST', '/admin/dashboard/ota/trigger', {
+    roomId: roomC._id.toString()
+  }, adminToken);
+  record('duplicate offline trigger returns the existing pending trigger',
+    pendingC.status === 'pending'
+      && response.body.data.results[0].status === 'reused'
+      && response.body.data.results[0].triggerId === pendingC.triggerId);
+
+  // ── 7. Diag completion is the only completion signal ─────────────────────
+  // Ensure roomA has served release A fully (previous section did; status may
+  // have been reset by resetOtaState above, so serve again quickly).
+  clearPublished();
+  await inject(
+    boardTopic(roomA.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 0, hwRev: 1, versionPacked: 0x02000002 })
+  );
+  for (let offset = 0; offset < releaseA.image.length; offset += 1024) {
+    await inject(
+      boardTopic(roomA.esp_id, 'ota/req'),
+      makeChunkFrame({ slot: 0, hwRev: 1, offset, maxLen: 1024 })
+    );
+  }
+
+  await inject(boardTopic(roomA.esp_id, 'diag'), JSON.stringify({
+    fw: '2.0.2', slot: 'A', hw: 1, ota: 'idle'
+  }));
+  statusResponse = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomA._id}`, null, adminToken
+  );
+  record('diag with a non-matching fw does not mark the served release completed',
+    !statusResponse.body.data.observations[0].lastCompletion);
+
+  await inject(boardTopic(roomA.esp_id, 'diag'), JSON.stringify({
+    fw: '2.0.3', slot: 'B', hw: 1, ota: 'idle'
+  }));
+  statusResponse = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomA._id}`, null, adminToken
+  );
+  record('diag with matching fw but the wrong slot does not mark completion',
+    !statusResponse.body.data.observations[0].lastCompletion);
+  await inject(boardTopic(roomA.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 0, hwRev: 1, versionPacked: 0x02000002 }));
+  for (let offset = 0; offset < releaseA.image.length; offset += 1024) {
+    await inject(
+      boardTopic(roomA.esp_id, 'ota/req'),
+      makeChunkFrame({ slot: 0, hwRev: 1, offset, maxLen: 1024 })
+    );
+  }
+
+  await inject(boardTopic(roomA.esp_id, 'diag'), JSON.stringify({
+    fw: '2.0.3', slot: 'A', hw: 1, ota: 'idle'
+  }));
+  statusResponse = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomA._id}`, null, adminToken
+  );
+  const obsA = statusResponse.body.data.observations[0];
+  record('diag fw matching the served release version marks completion and records slot',
+    obsA.lastCompletion
+      && obsA.lastCompletion.version === '2.0.3'
+      && obsA.lastCompletion.reportedFw === '2.0.3'
+      && obsA.lastCompletion.reportedSlot === 'A'
+      && obsA.lastCompletion.releaseId === String(releaseAId)
+      && obsA.lastServed.completed === true);
+
+  record('diag clears the active transfer session for the room',
+    statusResponse.body.data.sessions.length === 0);
+
+  // ── 8. Session idle timeout ──────────────────────────────────────────────
+  process.env.OTA_SESSION_IDLE_TIMEOUT_MS = '80';
+  clearPublished();
+  otaService.resetOtaState();
+  await inject(
+    boardTopic(roomD.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 1, hwRev: 1, versionPacked: 0x02000002 })
+  );
+  statusResponse = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomD._id}`, null, adminToken
+  );
+  const sessionBeforeTimeout = statusResponse.body.data.sessions[0];
+  await sleep(130);
+  clearPublished();
+  await inject(
+    boardTopic(roomD.esp_id, 'ota/req'),
+    makeChunkFrame({ slot: 1, hwRev: 1, offset: 0, maxLen: 1024 })
+  );
+  statusResponse = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomD._id}`, null, adminToken
+  );
+  record('idle session expires and stops answering chunks',
+    Boolean(sessionBeforeTimeout)
+      && published.length === 0
+      && statusResponse.body.data.sessions.length === 0);
+
+  clearPublished();
+  await inject(
+    boardTopic(roomD.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 1, hwRev: 1, versionPacked: 0x02000002 })
+  );
+  statusResponse = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomD._id}`, null, adminToken
+  );
+  const sessionAfterTimeout = statusResponse.body.data.sessions[0];
+  record('a new manifest request after timeout starts a new session',
+    Boolean(sessionAfterTimeout)
+      && sessionBeforeTimeout
+      && sessionAfterTimeout.id !== sessionBeforeTimeout.id);
+  delete process.env.OTA_SESSION_IDLE_TIMEOUT_MS;
+  otaService.resetOtaState();
+
+  // ── 9. Corrupted binary refusal and delete fallback ──────────────────────
+  const storedReleaseA = await OtaRelease.findOne({ hw_rev: 1, slot: 0, version_packed: releaseA.versionPacked }).lean();
+  const imagePath = path.join(OTA_DIR, storedReleaseA.storage_key, 'image.bin');
+  const originalImage = fs.readFileSync(imagePath);
+  const corruptedImage = Buffer.from(originalImage);
+  corruptedImage[10] ^= 0xff;
+  fs.writeFileSync(imagePath, corruptedImage);
+  clearPublished();
+  await inject(
+    boardTopic(roomC.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 0, hwRev: 1, versionPacked: 0x02000002 })
+  );
+  statusResponse = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomC._id}`, null, adminToken
+  );
+  record('corrupted binary is refused and never served',
+    publishedFor(boardTopic(roomC.esp_id, 'ota/res/manifest')).length === 0
+      && statusResponse.body.data.observations[0].lastError
+      && statusResponse.body.data.observations[0].lastError.code === 'OTA_RELEASE_CORRUPTED');
+  fs.writeFileSync(imagePath, originalImage);
+
+  const manifestPath = path.join(OTA_DIR, storedReleaseA.storage_key, 'manifest.bin');
+  const originalManifest = fs.readFileSync(manifestPath);
+  const corruptedManifest = Buffer.from(originalManifest);
+  corruptedManifest[100] ^= 0xff;
+  fs.writeFileSync(manifestPath, corruptedManifest);
+  clearPublished();
+  await inject(
+    boardTopic(roomC.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 0, hwRev: 1, versionPacked: 0x02000002 })
+  );
+  record('corrupted stored manifest is refused and never served',
+    publishedFor(boardTopic(roomC.esp_id, 'ota/res/manifest')).length === 0);
+  fs.writeFileSync(manifestPath, originalManifest);
+
+  const releaseANew = makeRelease({
+    baseName: 'fw-a-new',
+    slot: 'A',
+    version: { major: 2, minor: 0, patch: 5 },
+    image: makeImage(264, 30),
+    keyPair
+  });
+  response = await uploadFiles(releaseANew.files, adminToken);
+  record('newer slot A release uploads', response.statusCode === 201);
+  const releaseANewId = response.body.data.id;
+
+  clearPublished();
+  await inject(
+    boardTopic(roomA.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 0, hwRev: 1, versionPacked: 0x02000003 })
+  );
+  let servedLatest = publishedFor(boardTopic(roomA.esp_id, 'ota/res/manifest'));
+  record('newest release per (hw_rev, slot) is selected',
+    servedLatest.length === 1
+      && protocol.parseManifest(servedLatest[0].payload).versionPacked === releaseANew.versionPacked);
+
+  response = await request(PORT, 'DELETE', `/admin/dashboard/ota/releases/${releaseANewId}`, null, adminToken);
+  const newReleaseDir = path.join(OTA_DIR, (await OtaRelease.findById(releaseANewId)) ? 'missing' : 'missing');
+  record('deleting the newest release succeeds and removes storage metadata',
+    response.statusCode === 200
+      && (await OtaRelease.findById(releaseANewId)) === null
+      && !fs.existsSync(path.join(OTA_DIR, (await OtaRelease.findOne({ version_packed: releaseANew.versionPacked }).lean() || {}).storage_key || 'deleted-check')));
+  // Verify the previous newest release is served again.
+  clearPublished();
+  await inject(
+    boardTopic(roomA.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 0, hwRev: 1, versionPacked: 0x02000003 })
+  );
+  servedLatest = publishedFor(boardTopic(roomA.esp_id, 'ota/res/manifest'));
+  record('deleting the newest release falls back to the next newest release',
+    servedLatest.length === 1
+      && servedLatest[0].payload.equals(releaseA.manifest));
+
+  // Delete remaining old release so only the primary A remains.
+  if (releaseAOldId) {
+    response = await request(PORT, 'DELETE', `/admin/dashboard/ota/releases/${releaseAOldId}`, null, adminToken);
+    record('older release delete succeeds', response.statusCode === 200);
+  }
+  void newReleaseDir;
+
+  // ── 10. Publish options and board ACLs ───────────────────────────────────
+  const otaPublishes = published.filter((entry) => /\/ota\/(check|res\/manifest|res\/chunk)$/.test(entry.topic));
+  record('all OTA publishes use QoS 1 and retain=false',
+    otaPublishes.every((entry) => entry.options.qos === 1 && entry.options.retain === false));
+
+  const acls = buildBoardAcls(String(roomA._id), roomA.esp_id);
+  const publishTopics = new Set(acls.filter((acl) => acl.acltype === 'publishClientSend').map((acl) => acl.topic));
+  const receiveSubTopics = new Set(acls
+    .filter((acl) => acl.acltype === 'subscribePattern' && acl.allow)
+    .map((acl) => acl.topic));
+  const ownA = `home-automation/esp/${roomA.esp_id}`;
+  record('board ACL allows publishing its own legacy topics and OTA request/diag only',
+    publishTopics.has(`${ownA}/auth`)
+      && publishTopics.has(`${ownA}/compact-state`)
+      && publishTopics.has(`${ownA}/disconnect`)
+      && publishTopics.has(`${ownA}/status`)
+      && publishTopics.has(`${ownA}/ota/req`)
+      && publishTopics.has(`${ownA}/diag`)
+      && !publishTopics.has(`${ownA}/ota/check`)
+      && !publishTopics.has(`${ownA}/ota/res/manifest`)
+      && !publishTopics.has(`${ownA}/ota/res/chunk`)
+      && !publishTopics.has(`${ownA}/#`));
+  record('board ACL allows subscribing only to its own OTA answers and legacy topics',
+    receiveSubTopics.has(`${ownA}/auth/response`)
+      && receiveSubTopics.has(`${ownA}/compact-state/response`)
+      && receiveSubTopics.has(`${ownA}/ota/check`)
+      && receiveSubTopics.has(`${ownA}/ota/res/manifest`)
+      && receiveSubTopics.has(`${ownA}/ota/res/chunk`)
+      && receiveSubTopics.has(`home-automation/esp/room/${roomA._id}/#`)
+      && !receiveSubTopics.has(`${ownA}/ota/req`)
+      && !receiveSubTopics.has(`${ownA}/diag`)
+      && !receiveSubTopics.has(`${ownA}/#`));
+
+  const customAcls = buildBoardAcls(String(roomB._id), roomB.esp_id);
+  const customTopics = new Set(customAcls.map((acl) => acl.topic));
+  record('custom board ACL uses only the effective board id',
+    customTopics.has(`home-automation/esp/${roomB.esp_id}/ota/req`)
+      && !customTopics.has(`home-automation/esp/esp_${roomB._id}/ota/req`));
+
+  // Cleanup created rooms/users/apartment.
+  await Room.deleteMany({ _id: { $in: [roomA._id, roomB._id, roomC._id, roomD._id] } });
+  await Apartment.deleteOne({ _id: apartment._id });
+  await User.deleteMany({ _id: { $in: [admin._id, customer._id] } });
+  await OtaRelease.deleteMany({});
+}
+
+main()
+  .then(async () => {
+    try { await stopServer(); } catch { /* ignore */ }
+    context.client = null;
+    otaService.resetOtaState();
+    try { fs.rmSync(OTA_DIR, { recursive: true, force: true }); } catch { /* ignore */ }
+    console.log(results.join('\n'));
+    console.log(`\n${passed} passed, ${failed} failed`);
+    process.exit(failed === 0 ? 0 : 1);
+  })
+  .catch(async (error) => {
+    console.error(error);
+    console.log(results.join('\n'));
+    try { await stopServer(); } catch { /* ignore */ }
+    context.client = null;
+    otaService.resetOtaState();
+    try { fs.rmSync(OTA_DIR, { recursive: true, force: true }); } catch { /* ignore */ }
+    console.log(`\n${passed} passed, ${failed} failed`);
+    process.exit(1);
+  });

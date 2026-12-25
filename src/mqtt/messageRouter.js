@@ -8,6 +8,7 @@ const deviceHandler = require('./handlers/deviceHandler');
 const roomHandler = require('./handlers/roomHandler');
 const espHandler = require('./handlers/espHandler');
 const presenceHandler = require('./handlers/presenceHandler');
+const otaHandler = require('./handlers/otaHandler');
 const logger = require('../config/logger');
 
 /**
@@ -30,9 +31,14 @@ async function handleMessage(topic, message) {
   const route = matchTopic(topic);
   if (!route) return;
 
-  const payload = parsePayload(message);
-
   try {
+    // OTA request frames are raw binary and must never be JSON-parsed.
+    if (route.type === 'esp-ota-req') {
+      await otaHandler.handleOtaRequestMessage(route.id, message);
+      return;
+    }
+
+    const payload = parsePayload(message);
     switch (route.type) {
       case 'device-state':
         await deviceHandler.handleDeviceStateMessage(route.id, payload);
@@ -54,6 +60,9 @@ async function handleMessage(topic, message) {
         break;
       case 'esp-disconnect':
         await espHandler.handleEspDisconnection(route.id);
+        break;
+      case 'esp-diag':
+        await otaHandler.handleDiagMessage(route.id, payload);
         break;
       case 'esp-presence':
         await presenceHandler.handleEspPresenceMessage(route.id, payload);

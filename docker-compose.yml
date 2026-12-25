@@ -87,6 +87,7 @@ services:
       - .env
     volumes:
       - ./logs:/app/logs
+      - ota-releases:/app/ota-releases
     networks:
       - contech-network
     depends_on:
@@ -190,3 +191,5 @@ volumes:
   mosquitto-data:
   mosquitto-logs:
   redis-data:
+  ota-releases:
+    driver: local

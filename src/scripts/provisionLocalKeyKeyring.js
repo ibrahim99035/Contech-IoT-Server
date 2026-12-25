@@ -12,9 +12,15 @@
  *      present).
  *   3. Otherwise fail with instructions to restore the backup.
  *
+ * The encrypted keyring backup and its passphrase are stored in separate
+ * directories by default:
+ *   backup:     ~/.config/contech-local-key/keyring-backup.json
+ *   passphrase: ~/.config/contech-local-key-passphrase/backup-passphrase.txt
+ *
  * Usage:
  *   node src/scripts/provisionLocalKeyKeyring.js \
- *     --env-file .env --backup-dir ~/.config/contech-local-key [--allow-generate]
+ *     --env-file .env --backup-dir ~/.config/contech-local-key \
+ *     [--passphrase-dir ~/.config/contech-local-key-passphrase] [--allow-generate]
  */
 
 'use strict';
@@ -160,11 +166,52 @@ function validateKeyring(keysRaw, activeRaw) {
   };
 }
 
-function readPassphrase(backupDir, { create = false } = {}) {
+function ensurePrivateDir(dirPath) {
+  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  fs.chmodSync(dirPath, 0o700);
+}
+
+/**
+ * One-time migration for hosts provisioned before the passphrase was stored
+ * separately: move the co-located copy out of the encrypted backup directory.
+ */
+function migrateLegacyPassphrase(backupDir, passphraseDir) {
+  const legacyPath = path.join(backupDir, PASSPHRASE_FILE);
+  const separatePath = path.join(passphraseDir, PASSPHRASE_FILE);
+  if (path.resolve(legacyPath) === path.resolve(separatePath)) return;
+  if (!fs.existsSync(legacyPath)) return;
+
+  if (fs.existsSync(separatePath)) {
+    const legacyValue = fs.readFileSync(legacyPath, 'utf8').trim();
+    const separateValue = fs.readFileSync(separatePath, 'utf8').trim();
+    if (legacyValue !== separateValue) {
+      throw new Error(
+        `both a legacy co-located passphrase (${legacyPath}) and a separate passphrase (${separatePath}) exist with different contents; resolve them before provisioning`
+      );
+    }
+    fs.unlinkSync(legacyPath);
+    log(`removed duplicate legacy backup passphrase (${legacyPath})`);
+    return;
+  }
+
+  ensurePrivateDir(passphraseDir);
+  try {
+    fs.renameSync(legacyPath, separatePath);
+  } catch (error) {
+    if (error.code !== 'EXDEV') throw error;
+    const legacyValue = fs.readFileSync(legacyPath, 'utf8');
+    writeFileAtomic(separatePath, legacyValue, 0o600);
+    fs.unlinkSync(legacyPath);
+  }
+  fs.chmodSync(separatePath, 0o600);
+  log(`moved legacy backup passphrase to separate directory (${separatePath})`);
+}
+
+function readPassphrase(passphraseDir, { create = false } = {}) {
   const envPassphrase = process.env.LOCAL_KEY_BACKUP_PASSPHRASE;
   if (envPassphrase) return envPassphrase;
 
-  const filePath = path.join(backupDir, PASSPHRASE_FILE);
+  const filePath = path.join(passphraseDir, PASSPHRASE_FILE);
   try {
     const existing = fs.readFileSync(filePath, 'utf8').trim();
     if (existing) return existing;
@@ -173,9 +220,10 @@ function readPassphrase(backupDir, { create = false } = {}) {
   }
 
   if (!create) return null;
+  ensurePrivateDir(passphraseDir);
   const generated = crypto.randomBytes(32).toString('hex');
   writeFileAtomic(filePath, `${generated}\n`, 0o600);
-  log(`generated backup passphrase file ${filePath} (mode 600)`);
+  log(`generated backup passphrase file ${filePath} (mode 600, separate from backup)`);
   return generated;
 }
 
@@ -213,10 +261,9 @@ function backupMatches(record, expected, passphrase) {
   return keysMatch(expected.keys, payloadKeysRaw);
 }
 
-function ensureBackup(backupDir, keyring, enabled) {
+function ensureBackup(backupDir, passphraseDir, keyring, enabled) {
   const backupPath = path.join(backupDir, BACKUP_FILE);
-  fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
-  fs.chmodSync(backupDir, 0o700);
+  ensurePrivateDir(backupDir);
   const payload = {
     localKeyEnabled: String(enabled),
     localKeyEncKeys: JSON.stringify(keyring.keysRawObject),
@@ -235,7 +282,7 @@ function ensureBackup(backupDir, keyring, enabled) {
   if (existing) {
     // Never mint a replacement passphrase for an existing backup file: that
     // would make the old encrypted backup unreadable and hide the mistake.
-    const passphrase = readPassphrase(backupDir, { create: false });
+    const passphrase = readPassphrase(passphraseDir, { create: false });
     if (!passphrase) {
       throw new Error(
         `existing keyring backup at ${backupPath} requires its passphrase before it can be verified; refusing to replace it`
@@ -253,7 +300,7 @@ function ensureBackup(backupDir, keyring, enabled) {
     }
   }
 
-  const passphrase = readPassphrase(backupDir, { create: true });
+  const passphrase = readPassphrase(passphraseDir, { create: true });
   const encrypted = encryptBackup(payload, passphrase);
   writeFileAtomic(backupPath, `${JSON.stringify(encrypted, null, 2)}\n`, 0o600);
 
@@ -276,6 +323,15 @@ function main() {
       process.env.LOCAL_KEY_CONFIG_DIR ||
       path.join(os.homedir(), '.config', 'contech-local-key')
   );
+  const passphraseDir = path.resolve(
+    argValue('--passphrase-dir') ||
+      process.env.LOCAL_KEY_PASSPHRASE_DIR ||
+      path.join(os.homedir(), '.config', 'contech-local-key-passphrase')
+  );
+  if (backupDir === passphraseDir) {
+    throw new Error('the keyring backup passphrase must be stored in a directory separate from the encrypted backup');
+  }
+  migrateLegacyPassphrase(backupDir, passphraseDir);
   const allowGenerate = hasFlag('--allow-generate') ||
     String(argValue('--allow-generate') || '').toLowerCase() === 'true';
 
@@ -312,7 +368,7 @@ function main() {
     const backupExists = fs.existsSync(backupPath);
 
     if (backupExists) {
-      const passphrase = readPassphrase(backupDir, { create: false });
+      const passphrase = readPassphrase(passphraseDir, { create: false });
       if (!passphrase) {
         throw new Error(
           `local-key keyring is missing and encrypted backup exists at ${backupPath} but no passphrase is available; restore it explicitly before deploying`
@@ -370,7 +426,7 @@ function main() {
     log(`local-key keyring present with key IDs ${Array.from(validation.keys.keys()).sort((a, b) => a - b).join(',')} (active ${validation.activeId})`);
   }
 
-  ensureBackup(backupDir, {
+  ensureBackup(backupDir, passphraseDir, {
     keysRawObject: JSON.parse(keysRaw),
     keys: validation.keys,
     activeId: validation.activeId

@@ -42,6 +42,7 @@ const roomAdminRoutes = require('../../src/adminRoutes/roomAdminRoutes');
 const deviceAdminRoutes = require('../../src/adminRoutes/deviceAdminRoutes');
 const taskAdminRoutes = require('../../src/adminRoutes/taskAdminRoutes');
 const limitsRoutes = require('../../src/adminRoutes/LimitsRoutes');
+const otaAdminRoutes = require('../../src/adminRoutes/otaAdminRoutes');
 
 const { notFound } = require('../../src/middleware/notFound');
 const { errorHandler } = require('../../src/middleware/errorHandler');
@@ -145,6 +146,7 @@ async function startServer({ httpPort = process.env.PORT || 5090, mongoUri = pro
   app.use('/admin/dashboard/devices', deviceAdminRoutes);
   app.use('/admin/dashboard/tasks', taskAdminRoutes);
   app.use('/admin/dashboard/subscription-limits', limitsRoutes);
+  app.use('/admin/dashboard/ota', otaAdminRoutes);
 
   app.get('/health', (req, res) => res.status(200).json({ status: 'OK' }));
 

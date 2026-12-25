@@ -331,6 +331,7 @@ async function main() {
   const provisionTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'contech-local-key-provision-'));
   const provisionEnvFile = path.join(provisionTmp, '.env');
   const provisionBackupDir = path.join(provisionTmp, 'config');
+  const provisionPassphraseDir = path.join(provisionTmp, 'passphrase');
   fs.writeFileSync(provisionEnvFile, 'LOCAL_KEY_ENABLED=true\nOTHER_SETTING=keep\n', { mode: 0o600 });
 
   let refusedWithoutGenerate = false;
@@ -339,7 +340,8 @@ async function main() {
     execFileSync(process.execPath, [
       provisionScript,
       '--env-file', provisionEnvFile,
-      '--backup-dir', provisionBackupDir
+      '--backup-dir', provisionBackupDir,
+      '--passphrase-dir', provisionPassphraseDir
     ], { cwd: path.join(__dirname, '..'), env: cleanLocalKeyEnv(), encoding: 'utf8', stdio: 'pipe' });
   } catch (error) {
     refusedWithoutGenerate = true;
@@ -354,6 +356,7 @@ async function main() {
     provisionScript,
     '--env-file', provisionEnvFile,
     '--backup-dir', provisionBackupDir,
+    '--passphrase-dir', provisionPassphraseDir,
     '--allow-generate'
   ], { cwd: path.join(__dirname, '..'), env: cleanLocalKeyEnv(), encoding: 'utf8' });
   const generatedEnvText = fs.readFileSync(provisionEnvFile, 'utf8');
@@ -361,7 +364,7 @@ async function main() {
   const generatedKeys = JSON.parse(generatedEnv.LOCAL_KEY_ENC_KEYS);
   const generatedKey = generatedKeys['1'];
   const generatedBackupPath = path.join(provisionBackupDir, 'keyring-backup.json');
-  const generatedPassphrasePath = path.join(provisionBackupDir, 'backup-passphrase.txt');
+  const generatedPassphrasePath = path.join(provisionPassphraseDir, 'backup-passphrase.txt');
   const generatedBackupText = fs.readFileSync(generatedBackupPath, 'utf8');
   const generatedPassphrase = fs.readFileSync(generatedPassphrasePath, 'utf8').trim();
   record('keyring provisioning creates a fresh keyring and preserves .env settings',
@@ -370,7 +373,9 @@ async function main() {
       && generatedEnv.OTHER_SETTING === 'keep'
       && (fs.statSync(provisionEnvFile).mode & 0o777) === 0o600
       && (fs.statSync(generatedBackupPath).mode & 0o777) === 0o600
-      && (fs.statSync(generatedPassphrasePath).mode & 0o777) === 0o600);
+      && (fs.statSync(generatedPassphrasePath).mode & 0o777) === 0o600
+      && (fs.statSync(provisionPassphraseDir).mode & 0o777) === 0o700
+      && !fs.existsSync(path.join(provisionBackupDir, 'backup-passphrase.txt')));
   record('keyring provisioning never prints or stores plaintext secrets',
     !generateOutput.includes(generatedKey)
       && !generateOutput.includes(generatedPassphrase)
@@ -380,13 +385,43 @@ async function main() {
   const secondOutput = execFileSync(process.execPath, [
     provisionScript,
     '--env-file', provisionEnvFile,
-    '--backup-dir', provisionBackupDir
+    '--backup-dir', provisionBackupDir,
+    '--passphrase-dir', provisionPassphraseDir
   ], { cwd: path.join(__dirname, '..'), env: cleanLocalKeyEnv(), encoding: 'utf8' });
   record('keyring provisioning is idempotent and does not overwrite existing keys or backup',
     fs.readFileSync(provisionEnvFile, 'utf8') === generatedEnvText
       && fs.readFileSync(generatedBackupPath, 'utf8') === generatedBackupText
       && secondOutput.includes('present')
       && secondOutput.includes('matches current keyring'));
+
+  // A legacy co-located passphrase is moved out of the backup directory.
+  const legacyPassphrasePath = path.join(provisionBackupDir, 'backup-passphrase.txt');
+  fs.renameSync(generatedPassphrasePath, legacyPassphrasePath);
+  const migrationOutput = execFileSync(process.execPath, [
+    provisionScript,
+    '--env-file', provisionEnvFile,
+    '--backup-dir', provisionBackupDir,
+    '--passphrase-dir', provisionPassphraseDir
+  ], { cwd: path.join(__dirname, '..'), env: cleanLocalKeyEnv(), encoding: 'utf8' });
+  record('keyring provisioning moves a legacy co-located passphrase to the separate directory',
+    migrationOutput.includes('moved legacy backup passphrase')
+      && fs.existsSync(generatedPassphrasePath)
+      && !fs.existsSync(legacyPassphrasePath)
+      && fs.readFileSync(generatedPassphrasePath, 'utf8').trim() === generatedPassphrase);
+
+  let sameDirRejected = false;
+  try {
+    execFileSync(process.execPath, [
+      provisionScript,
+      '--env-file', provisionEnvFile,
+      '--backup-dir', provisionBackupDir,
+      '--passphrase-dir', provisionBackupDir
+    ], { cwd: path.join(__dirname, '..'), env: cleanLocalKeyEnv(), encoding: 'utf8', stdio: 'pipe' });
+  } catch {
+    sameDirRejected = true;
+  }
+  record('keyring provisioning rejects co-locating the passphrase with the backup',
+    sameDirRejected && fs.existsSync(generatedPassphrasePath));
 
   const parkedPassphrasePath = `${generatedPassphrasePath}.parked`;
   fs.renameSync(generatedPassphrasePath, parkedPassphrasePath);
@@ -395,7 +430,8 @@ async function main() {
     execFileSync(process.execPath, [
       provisionScript,
       '--env-file', provisionEnvFile,
-      '--backup-dir', provisionBackupDir
+      '--backup-dir', provisionBackupDir,
+      '--passphrase-dir', provisionPassphraseDir
     ], { cwd: path.join(__dirname, '..'), env: cleanLocalKeyEnv(), encoding: 'utf8', stdio: 'pipe' });
   } catch {
     missingPassphraseRejected = true;
@@ -411,7 +447,8 @@ async function main() {
   const restoreOutput = execFileSync(process.execPath, [
     provisionScript,
     '--env-file', restoreEnvFile,
-    '--backup-dir', provisionBackupDir
+    '--backup-dir', provisionBackupDir,
+    '--passphrase-dir', provisionPassphraseDir
   ], { cwd: path.join(__dirname, '..'), env: cleanLocalKeyEnv(), encoding: 'utf8' });
   const restoredProvision = parseEnvValues(fs.readFileSync(restoreEnvFile, 'utf8'));
   record('keyring provisioning restores a missing keyring from encrypted backup',
@@ -427,7 +464,8 @@ async function main() {
     execFileSync(process.execPath, [
       provisionScript,
       '--env-file', invalidEnvFile,
-      '--backup-dir', provisionBackupDir
+      '--backup-dir', provisionBackupDir,
+      '--passphrase-dir', provisionPassphraseDir
     ], { cwd: path.join(__dirname, '..'), env: cleanLocalKeyEnv(), encoding: 'utf8', stdio: 'pipe' });
   } catch {
     invalidRejected = true;
@@ -755,11 +793,17 @@ async function main() {
   const customAcls = buildBoardAcls(String(customAliasRoom._id), 'custom-persisted-board');
   const customAclTopics = new Set(customAcls.map((acl) => acl.topic));
   record('custom board ACLs do not include the legacy alias topic',
-    customAclTopics.has('home-automation/esp/custom-persisted-board/#')
-      && !customAclTopics.has(`home-automation/esp/esp_${customAliasRoom._id}/#`));
+    customAclTopics.has('home-automation/esp/custom-persisted-board/ota/req')
+      && customAclTopics.has('home-automation/esp/custom-persisted-board/diag')
+      && customAclTopics.has('home-automation/esp/custom-persisted-board/ota/check')
+      && !customAclTopics.has(`home-automation/esp/esp_${customAliasRoom._id}/ota/req`)
+      && !customAclTopics.has(`home-automation/esp/esp_${customAliasRoom._id}/diag`)
+      && !customAclTopics.has(`home-automation/esp/esp_${customAliasRoom._id}/ota/check`));
   const fallbackAcls = buildBoardAcls(String(legacyAliasRoom._id), undefined);
   record('missing esp_id ACL fallback uses esp_<roomId>',
-    fallbackAcls.some((acl) => acl.topic === `home-automation/esp/${legacyRoomAlias}/#`));
+    fallbackAcls.some((acl) => acl.topic === `home-automation/esp/${legacyRoomAlias}/ota/req`)
+      && fallbackAcls.some((acl) => acl.topic === `home-automation/esp/${legacyRoomAlias}/diag`)
+      && fallbackAcls.some((acl) => acl.topic === `home-automation/esp/${legacyRoomAlias}/ota/check`));
   await Room.deleteMany({ _id: { $in: [customAliasRoom._id, legacyAliasRoom._id] } });
 
   // Query updates must mirror the save hook's local-key reset on real re-pair,

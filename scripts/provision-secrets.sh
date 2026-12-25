@@ -10,7 +10,8 @@
 #   - mongodb/keyfile        (replica-set keyFile, mode 400, uid:gid 999)
 #   - mosquitto/config/passwd (MQTT credentials from MQTT_USERNAME/MQTT_PASSWORD)
 #   - mosquitto/certs/*       (TLS cert for the broker, from nginx/ssl)
-#   - local-key keyring       (validated; encrypted backup kept outside the repo)
+#   - local-key keyring       (validated; encrypted backup kept outside the repo,
+#                              passphrase in a separate private directory)
 # and verifies (but does not create) the nginx TLS certificates, which are
 # populated by the certbot deploy hook. It also re-asserts ownership of the
 # MongoDB data volumes so the broker can run as the unprivileged 999 user.
@@ -107,6 +108,7 @@ fi
 # missing, the helper restores from the encrypted backup or fails the deploy
 # before the running stack is torn down.
 LOCAL_KEY_CONFIG_DIR="${LOCAL_KEY_CONFIG_DIR:-${HOME}/.config/contech-local-key}"
+LOCAL_KEY_PASSPHRASE_DIR="${LOCAL_KEY_PASSPHRASE_DIR:-${HOME}/.config/contech-local-key-passphrase}"
 MONGO_VOLUME="${PROJECT}_mongodb-data"
 ALLOW_LOCAL_KEY_GENERATE=false
 if docker volume inspect "$MONGO_VOLUME" >/dev/null 2>&1; then
@@ -125,18 +127,20 @@ if command -v node >/dev/null 2>&1; then
     "$ROOT/src/scripts/provisionLocalKeyKeyring.js"
     --env-file "$ROOT/.env"
     --backup-dir "$LOCAL_KEY_CONFIG_DIR"
+    --passphrase-dir "$LOCAL_KEY_PASSPHRASE_DIR"
   )
   if [ "$ALLOW_LOCAL_KEY_GENERATE" = "true" ]; then
     LOCAL_KEY_ARGS+=(--allow-generate)
   fi
   node "${LOCAL_KEY_ARGS[@]}"
 else
-  mkdir -p "$LOCAL_KEY_CONFIG_DIR"
-  chmod 700 "$LOCAL_KEY_CONFIG_DIR" 2>/dev/null || true
+  mkdir -p "$LOCAL_KEY_CONFIG_DIR" "$LOCAL_KEY_PASSPHRASE_DIR"
+  chmod 700 "$LOCAL_KEY_CONFIG_DIR" "$LOCAL_KEY_PASSPHRASE_DIR" 2>/dev/null || true
   LOCAL_KEY_ARGS=(
     /app/src/scripts/provisionLocalKeyKeyring.js
     --env-file /app/.env
     --backup-dir /config
+    --passphrase-dir /passphrase
   )
   if [ "$ALLOW_LOCAL_KEY_GENERATE" = "true" ]; then
     LOCAL_KEY_ARGS+=(--allow-generate)
@@ -144,6 +148,7 @@ else
   docker run --rm --user "$(id -u):$(id -g)" \
     -v "$ROOT:/app" \
     -v "$LOCAL_KEY_CONFIG_DIR:/config" \
+    -v "$LOCAL_KEY_PASSPHRASE_DIR:/passphrase" \
     -w /app \
     -e LOCAL_KEY_BACKUP_PASSPHRASE \
     -e LOCAL_KEY_ENABLED \
@@ -152,7 +157,7 @@ else
     node:22-alpine \
     node "${LOCAL_KEY_ARGS[@]}"
 fi
-log "local-key keyring validated and backed up in $LOCAL_KEY_CONFIG_DIR"
+log "local-key keyring validated; encrypted backup in $LOCAL_KEY_CONFIG_DIR; passphrase in separate directory $LOCAL_KEY_PASSPHRASE_DIR"
 log "WARN: keep an off-host copy of the encrypted backup and store its passphrase separately"
 
 # ── 5. MongoDB data-volume ownership (non-root runtime) ─────────────────────

@@ -106,6 +106,11 @@ jobs:
         env:
           MONGODB_URI: mongodb://127.0.0.1:27017/contech_room_local_key_test_db
         run: npm run test:room-local-key
+
+      - name: Run OTA server integration suite
+        env:
+          MONGODB_URI: mongodb://127.0.0.1:27017/contech_ota_test_db
+        run: npm run test:ota
   # This repository is public. Credentials committed here are readable by
   # anyone, so a leak must fail the build rather than reach main.
   secret-scan:

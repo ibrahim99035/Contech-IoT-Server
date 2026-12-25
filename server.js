@@ -55,6 +55,7 @@ const roomAdminRoutes = require('./src/adminRoutes/roomAdminRoutes');
 const taskAdminRoutes = require('./src/adminRoutes/taskAdminRoutes');
 const limitsRoutes = require('./src/adminRoutes/LimitsRoutes');
 const imageRoutes = require('./src/adminRoutes/imageRoutes');
+const otaAdminRoutes = require('./src/adminRoutes/otaAdminRoutes');
 
 // Subscription System Seeder
 const seedSubscriptionSystem = require('./src/scripts/seedSubscriptionLimits');
@@ -160,8 +161,13 @@ async function startServer() {
     app.use(metricsMiddleware);
 
     // ─── Swagger API Documentation ──────────────────────────────────────
-    setupSwagger(app);
-    logger.info('Swagger API Documentation mounted at /api-docs');
+    // Public API docs are disabled in production/deployment unless
+    // API_DOCS_ENABLED=true is explicitly set.
+    if (setupSwagger(app)) {
+      logger.info('Swagger API Documentation mounted at /api-docs');
+    } else {
+      logger.info('Swagger API Documentation disabled for this environment');
+    }
 
     // ─── API Routes ─────────────────────────────────────────────────────
     app.use('/api/auth', authRoutes);
@@ -188,6 +194,7 @@ async function startServer() {
     app.use('/admin/dashboard/tasks', taskAdminRoutes);
     app.use('/admin/dashboard/subscription-limits', limitsRoutes);
     app.use('/admin/dashboard/background-imgs-set', imageRoutes);
+    app.use('/admin/dashboard/ota', otaAdminRoutes);
 
     // Serve the Contech favicon so browsers do not request a missing file.
     app.get(['/favicon.ico', '/favicon.png'], (req, res) => {

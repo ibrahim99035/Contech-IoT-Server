@@ -299,6 +299,83 @@ async function main() {
     );
     record('board cannot receive another room command topic', otherRoomDenied);
 
+    // OTA topic boundaries: inbound request/diag only, outbound check/res only.
+    const ownOtaReq = `home-automation/esp/${boardOne.espId}/ota/req`;
+    const ownDiag = `home-automation/esp/${boardOne.espId}/diag`;
+    const ownCheck = `home-automation/esp/${boardOne.espId}/ota/check`;
+    const ownManifest = `home-automation/esp/${boardOne.espId}/ota/res/manifest`;
+    const ownChunk = `home-automation/esp/${boardOne.espId}/ota/res/chunk`;
+    await subscribe(shared, ownOtaReq);
+    await subscribe(shared, ownDiag);
+    const otaReqMessage = nextMessage(shared, ownOtaReq);
+    await publish(clientOne, ownOtaReq, 'ota-request');
+    const diagMessage = nextMessage(shared, ownDiag);
+    await publish(clientOne, ownDiag, '{"fw":"2.0.2","slot":"A"}');
+    record('board can publish its own OTA request and diag topics',
+      (await otaReqMessage) === 'ota-request' && (await diagMessage).includes('2.0.2'));
+
+    await subscribe(clientOne, ownCheck);
+    await subscribe(clientOne, ownManifest);
+    await subscribe(clientOne, ownChunk);
+    const checkMessage = nextMessage(clientOne, ownCheck);
+    await publish(shared, ownCheck, '1');
+    const manifestMessage = nextMessage(clientOne, ownManifest);
+    await publish(shared, ownManifest, Buffer.alloc(120, 1));
+    const chunkMessage = nextMessage(clientOne, ownChunk);
+    await publish(shared, ownChunk, Buffer.from([0, 0, 0, 0, 9, 8, 7, 6]));
+    record('board can subscribe to its own OTA check, manifest and chunk topics',
+      (await checkMessage) === '1'
+        && (await manifestMessage).length > 0
+        && (await chunkMessage).length > 0);
+
+    const otherOtaReq = `home-automation/esp/${boardTwo.espId}/ota/req`;
+    const otherCheck = `home-automation/esp/${boardTwo.espId}/ota/check`;
+    await subscribe(shared, otherOtaReq);
+    await subscribe(shared, otherCheck);
+    const crossBoardOtaPublishDenied = await expectNoMessage(
+      shared,
+      otherOtaReq,
+      () => publish(clientOne, otherOtaReq, 'cross-board')
+    );
+    record('board cannot publish another board OTA request topic', crossBoardOtaPublishDenied);
+
+    const ownCheckPublishDenied = await expectNoMessage(
+      shared,
+      ownCheck,
+      () => publish(clientOne, ownCheck, 'forged-check')
+    );
+    record('board cannot publish server-to-board OTA check topic', ownCheckPublishDenied);
+
+    let ownOtaSubscribeDenied = false;
+    try {
+      await subscribe(clientOne, ownOtaReq);
+    } catch {
+      ownOtaSubscribeDenied = true;
+    }
+    if (!ownOtaSubscribeDenied) {
+      ownOtaSubscribeDenied = await expectNoMessage(
+        clientOne,
+        ownOtaReq,
+        () => publish(shared, ownOtaReq, 'server-should-not-send')
+      );
+    }
+    record('board cannot subscribe to OTA request/diag topics', ownOtaSubscribeDenied);
+
+    let otherOtaSubscribeDenied = false;
+    try {
+      await subscribe(clientOne, otherCheck);
+    } catch {
+      otherOtaSubscribeDenied = true;
+    }
+    if (!otherOtaSubscribeDenied) {
+      otherOtaSubscribeDenied = await expectNoMessage(
+        clientOne,
+        otherCheck,
+        () => publish(shared, otherCheck, 'cross-board-check')
+      );
+    }
+    record('board cannot subscribe to another board OTA topics', otherOtaSubscribeDenied);
+
     const rotatedPassword = provisioning.generateMqttPassword();
     await provisioning.ensureBoardPassword({ ...boardOne, password: rotatedPassword });
     record('old board password stops working after rotation',

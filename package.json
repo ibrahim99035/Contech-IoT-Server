@@ -64,6 +64,7 @@
     "test:presence": "node test/run-presence.js",
     "test:room-secret": "node test/run-room-secret.js",
     "test:room-local-key": "node test/run-room-local-key.js",
+    "test:ota": "node test/run-ota.js",
     "test:mqtt-provisioning": "node test/run-mqtt-provisioning.js",
     "backfill:mqtt-credentials": "node src/scripts/backfillMqttCredentials.js",
     "local-key:backup": "node src/scripts/localKeyBackup.js backup",

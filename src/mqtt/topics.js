@@ -13,6 +13,8 @@ const SUBSCRIPTIONS = [
   { topic: 'home-automation/esp/+/auth', description: 'ESP auth topics' },
   { topic: 'home-automation/esp/+/status', description: 'ESP status topics' },
   { topic: 'home-automation/esp/+/disconnect', description: 'ESP disconnect topics' },
+  { topic: 'home-automation/esp/+/ota/req', description: 'ESP OTA request topics' },
+  { topic: 'home-automation/esp/+/diag', description: 'ESP diagnostic topics' },
   { topic: 'contech/presence/esp/+', description: 'broker ESP presence topics' }
 ];
 
@@ -23,6 +25,9 @@ const topics = {
   espRoomStateUpdate: (roomId) => `home-automation/esp/room/${roomId}/state-update`,
   espRoomBulkUpdate: (roomId) => `home-automation/esp/room/${roomId}/bulk-update`,
   espRoomTaskUpdate: (roomId) => `home-automation/esp/room/${roomId}/task-update`,
+  otaCheck: (boardId) => `home-automation/esp/${boardId}/ota/check`,
+  otaManifestResponse: (boardId) => `home-automation/esp/${boardId}/ota/res/manifest`,
+  otaChunkResponse: (boardId) => `home-automation/esp/${boardId}/ota/res/chunk`,
   deviceState: (deviceId) => `home-automation/${deviceId}/state`,
   deviceStatus: (deviceId) => `home-automation/${deviceId}/status`,
   deviceTask: (deviceId) => `home-automation/${deviceId}/task`,
@@ -37,6 +42,8 @@ const ROUTE_PATTERNS = {
   'esp-auth': /^home-automation\/esp\/([^/]+)\/auth$/,
   'esp-status': /^home-automation\/esp\/([^/]+)\/status$/,
   'esp-disconnect': /^home-automation\/esp\/([^/]+)\/disconnect$/,
+  'esp-ota-req': /^home-automation\/esp\/([^/]+)\/ota\/req$/,
+  'esp-diag': /^home-automation\/esp\/([^/]+)\/diag$/,
   'esp-presence': /^contech\/presence\/esp\/([^/]+)$/
 };
 

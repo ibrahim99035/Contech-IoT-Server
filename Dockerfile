@@ -35,8 +35,8 @@ COPY --from=production-deps /app/node_modules ./node_modules
 COPY --chown=nodejs:nodejs . .
 
 # Create necessary directories
-RUN mkdir -p uploads logs .adminjs && \
-    chown -R nodejs:nodejs uploads logs .adminjs
+RUN mkdir -p uploads logs .adminjs ota-releases && \
+    chown -R nodejs:nodejs uploads logs .adminjs ota-releases
 
 # Switch to non-root user
 USER nodejs

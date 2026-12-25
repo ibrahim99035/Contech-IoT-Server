@@ -83,13 +83,20 @@ keyring.
   no existing MongoDB data volume is present.
 - The encrypted backup is created or refreshed atomically in
   `~/.config/contech-local-key/keyring-backup.json` (mode `600`), and its
-  restore is verified without printing secrets. The passphrase comes from
-  `LOCAL_KEY_BACKUP_PASSPHRASE` or
-  `~/.config/contech-local-key/backup-passphrase.txt` (mode `600`).
+  restore is verified without printing secrets.
+- The passphrase is stored separately from the encrypted backup, in
+  `~/.config/contech-local-key-passphrase/backup-passphrase.txt` (mode `600`;
+  its directory is mode `700`). Override the backup directory with
+  `LOCAL_KEY_CONFIG_DIR` / `--backup-dir` and the passphrase directory with
+  `LOCAL_KEY_PASSPHRASE_DIR` / `--passphrase-dir`; the two directories must be
+  different. The passphrase still comes from `LOCAL_KEY_BACKUP_PASSPHRASE` when
+  set (for example from a secret manager). A legacy co-located
+  `backup-passphrase.txt` inside the backup directory is moved to the separate
+  passphrase directory on the next provisioning run.
 - Existing backups are never replaced when their passphrase is missing or does
   not decrypt them.
-- Keep the encrypted backup and passphrase in separate secure storage locations,
-  and keep at least one backup copy off-host.
+- Keep at least one encrypted backup copy off-host and store the passphrase in
+  separate secure storage.
 
 ### Manual backup and restore
 
