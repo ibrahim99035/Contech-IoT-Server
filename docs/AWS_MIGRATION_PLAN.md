@@ -47,7 +47,7 @@ Success means: identical public contract, identical TLS hostnames, no device re-
 | Redis | 7-alpine, 6 keys, 3.4 MB used, AOF on, `noeviction`, one delayed BullMQ job |
 | Mosquitto | 2.0.18 custom image with `contech_presence.so`, 8883 TLS, 1884/9002 internal, `persistence true`, data 12 KB |
 | nginx | 80/443, TLS SAN `api-bridge.contech-iot.com` + `mqtt.contech-iot.com`, expires **2027-02-20** |
-| Cert renewal | certbot `standalone`, pre-hook stops `contech-nginx`, deploy hooks copy certs and restart MQTT |
+| Cert renewal | certbot `standalone`, repository-managed hooks installed by `scripts/install-certbot-hooks.sh`: pre stops `contech-nginx`, deploy copies certs/restarts nginx/syncs MQTT TLS, post ensures nginx is running |
 | OpenObserve | separate project `/opt/openobserve`, v1.1.2, 567 MB data, 231 MB RAM, 7-day retention, basic-auth at `/logs/` |
 | Vector | 12.8 MB RAM, docker_logs + host_metrics + API `/metrics`, writes to OpenObserve |
 | DNS | Hostinger nameservers; `api-bridge` and `mqtt` A records → `88.222.220.235`; **TTL 7199 s (~2 h)** |
@@ -152,12 +152,12 @@ GitHub Actions (main) --OIDC--> IAM role --SSM Send-Command--> EC2
 | VPS component | AWS Phase 1 (free tier) | Notes |
 |---|---|---|
 | Host + Docker | EC2 `t3.micro`, Ubuntu 24.04, 30 GB gp3 | Tight RAM; see §6.4 |
-| `contech-api` | Same container from GHCR | No app change; `.env` identical except rotated non-JWT secrets |
+| `contech-api` | Same container from GHCR | No app change; `.env` identical except rotated non-JWT secrets; restore `ota-releases` volume and keep `OTA_MANIFEST_PUBLIC_KEY` |
 | `contech-mongodb` | Same container, EBS volume | Restore from `mongodump`; re-init `rs0`; recreate app users |
 | `contech-redis` | Same container | Restore volume to keep delayed job |
 | `contech-mqtt` | Same container, EIP:8883 | Image built in CI (not on the micro) |
 | `contech-nginx` | Same container | Same vhosts, cert, `/logs/` proxy |
-| certbot | Host certbot + copied `/etc/letsencrypt` | Standalone renewal, same hooks |
+| certbot | Host certbot + copied `/etc/letsencrypt` | Standalone renewal; hooks installed from repo by `scripts/install-certbot-hooks.sh` |
 | OpenObserve + Vector | Same project on EC2, **fresh empty data** | 567 MB history not migrated |
 | `.env` | SSM SecureString → rendered `.env` at boot/deploy | 0600, root-owned |
 | GHCR publish | API unchanged; **add MQTT image publish** | Avoid local compile on 1 GiB |
@@ -261,12 +261,13 @@ deploy/aws/
 | `/opt/openobserve/.env` (15 keys) | 570 B | Store in SSM `/contech/prod/openobserve-env` |
 | `mongodb/keyfile` | small | Copy, or regenerate and re-init `rs0` |
 | `nginx/ssl/*` + `ssl_options.conf` | 44 KB | Copy; verify expiry 2027-02-20 |
-| `/etc/letsencrypt/` | small | Copy lineage, account and hooks; keep only `copy-certs.sh` |
+| `/etc/letsencrypt/` | small | Copy lineage, account and renewal config; install consolidated hooks with `scripts/install-certbot-hooks.sh` (remove `copy-to-nginx.sh`) |
 | `nginx/conf.d/.htpasswd` | small | Copy (OpenObserve basic auth) |
 | `mosquitto/config/passwd` | small | Regenerated from new `MQTT_PASSWORD` by `provision-secrets.sh` |
 | Mongo data | < 1 MB / 8 KB dump | Final `mongodump` + restore; recreate `contech_user` and `contech_admin` |
 | Redis data | 6 keys | Stop Redis, tar `contech-smart-home-app_redis-data`, restore |
 | Mosquitto data | 12 KB | Tar `mosquitto/data` |
+| OTA releases | per-release image (max 520,192 B) + manifest + metadata | Tar `contech-smart-home-app_ota-releases` volume or re-upload signed releases; keep `OTA_MANIFEST_PUBLIC_KEY` in `/contech/prod/env` |
 | App logs | 48 MB | Skip |
 | OpenObserve data | 567 MB | **Skip — start fresh** |
 | `.env.bak.*`, `passwd.bak.*` | small | Do not migrate; shred during VPS cleanup |
@@ -292,9 +293,9 @@ Redis specifics:
 
 - Keep Hostinger nameservers; change only `api-bridge` and `mqtt` A records → EIP. Do not touch Vercel apex/www.
 - At **T-48 h** lower both TTLs to **300 s** (currently 7,199 s).
-- Copy Let's Encrypt lineage (`api-bridge.contech-iot.com`, SAN includes `mqtt`), renewal config, account and hooks.
+- Copy Let's Encrypt lineage (`api-bridge.contech-iot.com`, SAN includes `mqtt`), renewal config, and account.
 - Certbot uses **standalone** and stops `contech-nginx`; keep port 80 open.
-- Remove the duplicate `copy-to-nginx.sh` hook (calls `docker-compose` v1; redundant).
+- Install consolidated renewal hooks from the repo with `scripts/install-certbot-hooks.sh`: pre `stop-nginx.sh`, deploy `copy-certs.sh`, post `start-nginx.sh`; the obsolete `copy-to-nginx.sh` (`docker-compose` v1, redundant) must be absent.
 - After cutover run `certbot renew --dry-run`; optionally force renew in staging first.
 - On the old VPS disable this lineage's certbot timer after cutover so it does not fight DNS.
 - No Route 53 hosted zone and no ACM certificate in Phase 1 (both cost money/none are needed).
@@ -399,7 +400,7 @@ Note: `scripts/provision-secrets.sh` calls `docker run ... mongo:7.0` and `eclip
    tar czf /tmp/mosquitto-data.tgz -C /opt/contech-smart-home-app/mosquitto data
    ```
 5. Generate new non-JWT secrets (Mongo root, `contech_user`, `contech_admin`, Redis, MQTT, Mongo-Express), update `.env` in SSM, copy certs/keyfile/`/etc/letsencrypt`/`.htpasswd`, dumps and tarballs to AWS.
-6. Restore on AWS: Mongo (`rs.initiate`, `mongorestore --archive --gzip --drop`), create app users, Redis volume, Mosquitto data, deploy/start stack.
+6. Restore on AWS: Mongo (`rs.initiate`, `mongorestore --archive --gzip --drop`), create app users, Redis volume, Mosquitto data, OTA releases volume, deploy/start stack.
 7. Verify locally via EIP; confirm smoke checklist.
 8. Switch Hostinger A records to the EIP.
 9. Watch propagation and device reconnect:
@@ -442,7 +443,8 @@ Note: `scripts/provision-secrets.sh` calls `docker run ... mongo:7.0` and `eclip
 - [ ] Device/room command round-trips
 - [ ] Presence online/offline events appear
 - [ ] BullMQ delayed job intact (or knowingly absent)
-- [ ] Certificate valid; `certbot renew --dry-run` passes
+- [ ] Certificate valid; `certbot renew --dry-run` passes; consolidated hooks installed, `copy-to-nginx.sh` absent
+- [ ] `/api-docs` returns 404; OTA admin REST rejects unauthenticated calls; AdminJS OTA page requires an admin session
 - [ ] CloudWatch alarms OK; SNS test email received; budget alerts active
 - [ ] `5000`, `27017`, `6379`, `1884`, `9002`, `8081`, `5080` not reachable from internet
 - [ ] Feature flags unchanged: `ORG_MANAGEMENT_ENABLED=true`, billing/invites false, voice/public metrics false/unset

@@ -49,6 +49,8 @@ jobs:
           bash scripts/provision-secrets.sh
           echo "[1b/6] Ensuring MongoDB backup cron..."
           bash scripts/install-backup-cron.sh
+          echo "[1c/6] Ensuring consolidated certbot renewal hooks..."
+          bash scripts/install-certbot-hooks.sh
           echo "[2/6] Pre-building MQTT broker with presence plugin..."
           $COMPOSE build mqtt-broker
           echo "[3/6] Tearing down stale stack (volumes preserved)..."

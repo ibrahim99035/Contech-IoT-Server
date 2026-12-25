@@ -24,6 +24,7 @@ const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
 
 const PORT = 5105;
 const MONGO = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27019/contech_ota_test';
@@ -53,6 +54,7 @@ const { handleMessage } = require('../src/mqtt/messageRouter');
 const { SUBSCRIPTIONS } = require('../src/mqtt/topics');
 const { buildBoardAcls } = require('../src/services/mqttProvisioning');
 const otaService = require('../src/services/otaService');
+const otaPageHandler = require('../src/admin/otaPageHandler');
 const protocol = require('../src/services/otaProtocol');
 const swaggerSetup = require('../src/config/swagger');
 
@@ -126,6 +128,43 @@ function buildMultipart(files) {
 async function uploadFiles(files, token) {
   const multipart = buildMultipart(files);
   return rawRequest('POST', '/admin/dashboard/ota/releases', multipart.buffer, token, multipart.headers);
+}
+
+async function callOtaPage(request, currentAdmin) {
+  const captured = { statusCode: 200, body: null, calls: 0 };
+  const response = {
+    status(code) {
+      captured.statusCode = code;
+      return this;
+    },
+    json(payload) {
+      captured.body = payload;
+      captured.calls += 1;
+      return this;
+    }
+  };
+  const returned = await otaPageHandler({
+    method: 'GET',
+    fields: {},
+    query: {},
+    files: {},
+    ...request
+  }, response, { currentAdmin });
+  return { ...captured, returned };
+}
+
+function writeUploadTempFiles(files, transform = (file) => file.buffer) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'contech-ota-admin-'));
+  const rawFiles = {};
+  const paths = {};
+  for (const file of files) {
+    const filePath = path.join(dir, file.originalname);
+    const buffer = transform(file);
+    fs.writeFileSync(filePath, buffer);
+    paths[file.field] = filePath;
+    rawFiles[file.field] = { path: filePath, name: file.originalname, size: buffer.length };
+  }
+  return { dir, rawFiles, paths };
 }
 
 function derivePublicPoint(publicKey) {
@@ -1182,6 +1221,146 @@ async function main() {
     record('older release delete succeeds', response.statusCode === 200);
   }
   void newReleaseDir;
+
+  // ── 9b. AdminJS OTA page handler ─────────────────────────────────────────
+  const adminSession = { _id: String(admin._id), email: admin.email, role: 'admin' };
+  const emailOnlyAdminSession = { email: admin.email, role: 'admin' };
+
+  let pageResult = await callOtaPage({ method: 'GET' }, undefined);
+  record('AdminJS OTA page handler rejects requests without an admin session',
+    pageResult.statusCode === 401
+      && pageResult.body.code === 'UNAUTHORIZED'
+      && pageResult.returned === undefined);
+
+  pageResult = await callOtaPage(
+    { method: 'GET' },
+    { _id: String(customer._id), email: customer.email, role: 'admin' }
+  );
+  record('AdminJS OTA page handler re-checks the database role and rejects non-admins',
+    pageResult.statusCode === 403 && pageResult.body.code === 'FORBIDDEN');
+
+  pageResult = await callOtaPage(
+    { method: 'GET' },
+    {
+      _id: String(new mongoose.Types.ObjectId()),
+      email: admin.email,
+      role: 'admin'
+    }
+  );
+  record('AdminJS OTA page handler rejects an unknown session id without email fallback',
+    pageResult.statusCode === 403 && pageResult.body.code === 'FORBIDDEN');
+
+  pageResult = await callOtaPage({ method: 'GET', query: { slot: 'B' } }, emailOnlyAdminSession);
+  record('AdminJS OTA page lists releases and status for an admin session without _id',
+    pageResult.statusCode === 200
+      && pageResult.body.success === true
+      && pageResult.returned === undefined
+      && pageResult.body.data.releases.length === 1
+      && pageResult.body.data.releases[0].id === releaseBId
+      && pageResult.body.data.releases[0].slot === 'B'
+      && pageResult.body.data.status
+      && typeof pageResult.body.data.status.generatedAt === 'string');
+
+  const pageRelease = makeRelease({
+    baseName: 'fw-page',
+    slot: 'A',
+    version: { major: 2, minor: 0, patch: 10 },
+    image: makeImage(300, 41),
+    keyPair
+  });
+  const pageTemp = writeUploadTempFiles(pageRelease.files);
+  pageResult = await callOtaPage({
+    method: 'POST',
+    fields: { action: 'upload' },
+    files: pageTemp.rawFiles
+  }, adminSession);
+  fs.rmSync(pageTemp.dir, { recursive: true, force: true });
+  const pageReleaseId = pageResult.body && pageResult.body.data && pageResult.body.data.id;
+  const storedPageRelease = pageReleaseId
+    ? await OtaRelease.findById(pageReleaseId).lean()
+    : null;
+  record('AdminJS OTA page upload reads Formidable temp files, attributes uploaded_by and cleans up',
+    pageResult.statusCode === 201
+      && pageResult.body.success === true
+      && pageResult.body.data.version === '2.0.10'
+      && pageResult.body.data.slot === 'A'
+      && Boolean(storedPageRelease)
+      && String(storedPageRelease.uploaded_by) === String(admin._id)
+      && Object.values(pageTemp.paths).every((filePath) => !fs.existsSync(filePath)),
+    `status=${pageResult.statusCode} body=${JSON.stringify(pageResult.body).slice(0, 180)}`);
+
+  const invalidPageRelease = makeRelease({
+    baseName: 'fw-page-invalid',
+    slot: 'A',
+    version: { major: 2, minor: 0, patch: 11 },
+    image: makeImage(128, 42),
+    keyPair
+  });
+  const invalidPageTemp = writeUploadTempFiles(
+    invalidPageRelease.files,
+    (file) => (file.field === 'json' ? Buffer.from('{bad') : file.buffer)
+  );
+  pageResult = await callOtaPage({
+    method: 'POST',
+    fields: { action: 'upload' },
+    files: invalidPageTemp.rawFiles
+  }, adminSession);
+  fs.rmSync(invalidPageTemp.dir, { recursive: true, force: true });
+  record('AdminJS OTA page maps validation errors and still cleans up temp files',
+    pageResult.statusCode === 400
+      && pageResult.body.code === 'OTA_METADATA_INVALID'
+      && Object.values(invalidPageTemp.paths).every((filePath) => !fs.existsSync(filePath)));
+
+  pageResult = await callOtaPage({
+    method: 'POST',
+    fields: { action: 'trigger', roomIds: `${roomD._id}, ${roomC._id}` }
+  }, adminSession);
+  const pageTriggerResults = pageResult.body && pageResult.body.data && pageResult.body.data.results;
+  record('AdminJS OTA page trigger parses roomIds and uses the admin user id',
+    pageResult.statusCode === 200
+      && Array.isArray(pageTriggerResults)
+      && pageTriggerResults.length === 2
+      && pageTriggerResults.every((entry) => entry.status === 'pending'));
+
+  pageResult = await callOtaPage({
+    method: 'GET',
+    query: { action: 'status', roomId: String(roomD._id) }
+  }, adminSession);
+  record('AdminJS OTA page status filters by roomId and records requestedBy',
+    pageResult.statusCode === 200
+      && pageResult.body.data.roomId === String(roomD._id)
+      && pageResult.body.data.pendingTriggers.length === 1
+      && pageResult.body.data.pendingTriggers[0].roomId === String(roomD._id)
+      && pageResult.body.data.pendingTriggers[0].requestedBy === String(admin._id));
+  otaService.resetOtaState();
+
+  pageResult = await callOtaPage({ method: 'POST', fields: { action: 'list' } }, adminSession);
+  record('AdminJS OTA page rejects the wrong method for list',
+    pageResult.statusCode === 405 && pageResult.body.code === 'OTA_PAGE_METHOD_NOT_ALLOWED');
+
+  pageResult = await callOtaPage({ method: 'GET', query: { action: 'bogus' } }, adminSession);
+  record('AdminJS OTA page rejects unknown actions',
+    pageResult.statusCode === 400 && pageResult.body.code === 'OTA_PAGE_ACTION_INVALID');
+
+  pageResult = await callOtaPage({
+    method: 'POST',
+    fields: { action: 'delete', id: 'not-an-id' }
+  }, adminSession);
+  record('AdminJS OTA page maps invalid delete ids to the service error',
+    pageResult.statusCode === 400 && pageResult.body.code === 'OTA_RELEASE_ID_INVALID');
+
+  if (pageReleaseId) {
+    pageResult = await callOtaPage({
+      method: 'POST',
+      fields: { action: 'delete', id: pageReleaseId }
+    }, adminSession);
+    const deletedPageRelease = await OtaRelease.findById(pageReleaseId).lean();
+    record('AdminJS OTA page delete removes the release',
+      pageResult.statusCode === 200
+        && pageResult.body.success === true
+        && pageResult.body.message === 'OTA release deleted'
+        && deletedPageRelease === null);
+  }
 
   // ── 10. Publish options and board ACLs ───────────────────────────────────
   const otaPublishes = published.filter((entry) => /\/ota\/(check|res\/manifest|res\/chunk)$/.test(entry.topic));

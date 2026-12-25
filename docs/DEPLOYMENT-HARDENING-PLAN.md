@@ -1,8 +1,9 @@
 # Contech IoT Server — Deployment Hardening Plan
 
-Status: in progress
+Status: implemented (2026-12-25)
 Target: VPS `88.222.220.235`, `/opt/contech-smart-home-app` (shared with `rihla-prod`)
-Baseline commit: `df20030`
+Baseline commit: `78f15aa` (hardening + OTA server); follow-up commit adds the
+AdminJS OTA page, documentation cleanup, and consolidated certbot hooks.
 
 ## Context
 
@@ -17,8 +18,10 @@ Live facts that shaped the plan:
 - AdminJS uses express-session's in-memory `MemoryStore` in production.
 - `mongodb/keyfile`, `mosquitto/config/passwd`, TLS certs, and `.env` are untracked
   and manually provisioned; a fresh host cannot rebuild the stack.
-- Certificate renewal is already automated via `certbot.timer` + renewal hooks
-  (pre `stop-nginx`, deploy `copy-certs`/`copy-to-nginx`, post `start-nginx`).
+- Certificate renewal is automated via `certbot.timer` + repository-managed
+  hooks installed by `scripts/install-certbot-hooks.sh` (pre `stop-nginx`,
+  deploy `copy-certs`/MQTT cert sync, post `start-nginx`). The obsolete
+  `deploy/copy-to-nginx.sh` hook is removed.
 - Host: 3.8 GiB RAM, 1 vCPU, ~1.1 GiB swap in use; no memory limits on either stack.
 
 ## Decisions
@@ -27,7 +30,8 @@ Live facts that shaped the plan:
 - **Redis**: `noeviction`, `--maxmemory 256mb`.
 - **Mongo non-root**: deferred (live replica set + root-owned `/data/db`; low gain,
   real chown risk). Revisit with a backup window.
-- **Cert renewal**: already automated; only verify with `certbot renew --dry-run`.
+- **Cert renewal**: hooks consolidated in `scripts/certbot-hooks/` and installed
+  idempotently on deploy; verify with `certbot renew --dry-run --no-random-sleep-on-renew`.
 - **Delivery**: commit and push to `main`; CI builds/publishes; deploy workflow applies.
 
 ## Changes
@@ -43,6 +47,9 @@ Live facts that shaped the plan:
 - AdminJS: persist sessions in MongoDB via `connect-mongo` (`src/config/adminjs.js`),
   collection `adminjs_sessions`, ttl 6 days, `saveUninitialized: false`.
 - mongo-express: require `MONGO_EXPRESS_PASSWORD` (VPS `.env` + `.env.example`).
+- Swagger `/api-docs` disabled in production/deployment and denied with `404` at
+  nginx; OTA admin REST is admin-only and the AdminJS OTA page re-checks admin
+  role from the database on every request.
 
 ### P2 — reproducibility + hygiene
 - `scripts/provision-secrets.sh` (idempotent): create `mongodb/keyfile`
@@ -59,15 +66,21 @@ Live facts that shaped the plan:
 
 ## Not in scope
 - Mongo non-root (deferred).
-- Consolidating the two overlapping certbot deploy hooks.
 - Prometheus `/metrics` wiring / deleting stale alert rules.
-- Restricting Swagger `/api-docs`.
 
 ## Verification
 - `docker compose ps` all healthy; `rs.status().ok`; Redis `noeviction`.
 - No `MemoryStore` warning at startup.
 - `https://api-bridge.contech-iot.com/health` -> 200; off-host `:5000` closed.
+- `https://api-bridge.contech-iot.com/health/ready` -> 200.
+- `/api-docs` and `/api-docs*` -> 404 from the public host.
+- `/admin/dashboard/ota/releases` without a token -> 401; with a non-admin token
+  -> 403; `/admin/pages/ota` redirects unauthenticated users to `/admin/login`.
+- OTA release volume mounted at `/app/ota-releases`.
 - `docker stats` within caps over 24h; `certbot renew --dry-run` passes.
+- Certbot hooks installed from `scripts/certbot-hooks/`; obsolete
+  `/etc/letsencrypt/renewal-hooks/deploy/copy-to-nginx.sh` absent; renewal
+  leaves nginx and MQTT TLS healthy.
 
 ## Rollback
 Per-commit `git revert` + redeploy. All state is in named volumes; container

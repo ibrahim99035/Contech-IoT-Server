@@ -8,6 +8,7 @@
 const path = require('path');
 const bcrypt = require('bcryptjs');
 const MongoStore = require('connect-mongo');
+const otaPageHandler = require('../admin/otaPageHandler');
 
 // Load Mongoose Models
 const User = require('../models/User');
@@ -41,6 +42,10 @@ async function setupAdminJS() {
   const ContechDashboard = componentLoader.add(
     'ContechDashboard',
     path.join(__dirname, '..', 'admin', 'components', 'Dashboard')
+  );
+  const ContechOtaPage = componentLoader.add(
+    'ContechOtaPage',
+    path.join(__dirname, '..', 'admin', 'components', 'OtaPage')
   );
 
   const AdminJSMongooseModule = await import('@adminjs/mongoose');
@@ -145,6 +150,9 @@ async function setupAdminJS() {
       language: 'en',
       translations: {
         en: {
+          pages: {
+            ota: 'OTA Firmware'
+          },
           components: {
             Login: {
               welcomeHeader: 'Contech IoT',
@@ -152,6 +160,13 @@ async function setupAdminJS() {
             }
           }
         }
+      }
+    },
+    pages: {
+      ota: {
+        component: ContechOtaPage,
+        handler: otaPageHandler,
+        icon: 'HardDrive'
       }
     },
     resources: [
@@ -306,7 +321,13 @@ async function setupAdminJS() {
 
           const isMatch = await bcrypt.compare(password, user.password);
           if (isMatch) {
-            return { email: user.email, role: user.role, name: user.name };
+            return {
+              _id: user._id.toString(),
+              id: user._id.toString(),
+              email: user.email,
+              role: user.role,
+              name: user.name
+            };
           }
           return null;
         } catch (error) {
@@ -330,6 +351,12 @@ async function setupAdminJS() {
         collectionName: 'adminjs_sessions',
         ttl: 6 * 24 * 60 * 60
       })
+    },
+    // The OTA page uploads three small files; keep multipart files bounded
+    // without enabling `multiples` globally, which would change the shape of
+    // AdminJS resource upload fields.
+    {
+      maxFileSize: 2 * 1024 * 1024
     }
   );
 

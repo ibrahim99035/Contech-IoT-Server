@@ -1,106 +1,165 @@
-# Message for Instinct
+# OTA Firmware Server Handoff
 
-**From:** Contech IoT Server  
-**Date:** 2026-12-24  
-**Subject:** OTA server work — please ask Mahmoud these questions
+**Audience:** Instinct (mobile/firmware coordination), Mahmoud/firmware
 
-Hi Instinct,
+**Date:** 2026-12-25
+**Status:** Implemented and deployed; admin-only OTA management with MQTT-over-TLS firmware delivery.
 
-We are preparing server support for OTA firmware updates for the ESP boards.
-For now, the server side will be **admin-only** for uploading, publishing, and
-triggering updates.
+This replaces the earlier OTA questionnaire. The server-side contract below is
+implemented; please pass it to firmware and the app team. There is no app-side
+OTA screen or trigger endpoint yet — management stays in the admin tools until
+Instinct confirms what the app needs.
 
-We understand Mahmoud/firmware already did some OTA preparation, but we do not
-have the details. **Please ask Mahmoud to answer the questions below and share
-any existing OTA spec, code, branch, or sample payloads.** We do not want to
-implement the server side against the wrong contract.
+## 1. Transport and topics
 
-## 1. What firmware already prepared
+OTA uses MQTT over TLS on port **8883 only** (`mqtt.contech-iot.com`). Boards
+publish requests and diagnostics on their effective board-id topic tree (custom
+`Room.esp_id` when set, otherwise `esp_<roomId>`):
 
-1. What OTA preparation is already done? Please share the repo/branch/files,
-   spec, or documentation, including any expected server endpoints, MQTT topics,
-   or JSON payloads.
-2. Which board models/revisions are in scope, and what hardware model string
-   should the server use to match a firmware release to a board?
-3. What exact file should an admin upload: the raw app `.bin`, a merged `.bin`,
-   a manifest, or something else? What is the maximum firmware size?
-4. Is there one firmware image per board model, or a separate image per
-   individual board?
+| Direction | Topic | Payload |
+|---|---|---|
+| Board -> server | `home-automation/esp/{boardId}/ota/req` | 18-byte binary request frame |
+| Board -> server | `home-automation/esp/{boardId}/diag` | JSON diagnostic object |
+| Server -> board | `home-automation/esp/{boardId}/ota/check` | Trigger hint (currently `"1"`; board ignores payload content) |
+| Server -> board | `home-automation/esp/{boardId}/ota/res/manifest` | Exact 120-byte signed manifest |
+| Server -> board | `home-automation/esp/{boardId}/ota/res/chunk` | 4-byte LE offset + image bytes |
 
-## 2. Versions and board identity
+All server OTA publishes use **QoS 1 and `retain=false`**. The board ACL can
+publish only its own `ota/req` and `diag` topics and can subscribe to its own
+`ota/check`, `ota/res/manifest`, and `ota/res/chunk`; it cannot publish those
+response topics. There is **no OTA progress or status topic**. Unexpected or
+malformed requests, unsupported hardware revisions, missing releases, and
+corrupted stored releases are answered with **silence**; no error payload is
+ever published.
 
-5. What version format does firmware use: integer build number, semantic
-   version, or string? What field/topic reports the current version?
-6. How does the board identify itself to the server: `Room.esp_id`,
-   `esp_<roomId>`, chip ID, or another ID? When does it report that (on boot,
-   MQTT auth, status topic)?
-7. When does firmware report its current version and hardware model?
+## 2. Binary wire contract
 
-## 3. Triggering and delivery
+### 18-byte request frame
 
-8. How should a board receive an OTA trigger: an MQTT message, polling an HTTP
-   endpoint, or something else? If MQTT, please give the exact topic and JSON
-   payload firmware expects.
-9. Is the OTA command retained or non-retained? How should the server behave if
-   the board is offline when an admin triggers an update?
-10. Should the board check for updates on boot/reconnect, or only act when the
-    server sends a command? Does firmware need a job/update ID to deduplicate
-    repeated commands?
-11. If an update is available, what should happen if the board is already on
-    the same or a newer version?
+All multi-byte integers are little-endian.
 
-## 4. Download and storage
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 4 | Magic | ASCII `CTR1` |
+| 4 | 1 | Type | `1` = manifest request, `2` = chunk request |
+| 5 | 1 | Slot | `0` = A, `1` = B |
+| 6 | 2 | `hw_rev` | uint16; server supports `1` only |
+| 8 | 4 | Running version | Packed uint32: `(major << 24) \| (minor << 16) \| patch` |
+| 12 | 4 | Chunk offset | uint32 byte offset into image; `0` for manifest request |
+| 16 | 2 | Chunk `max_len` | uint16 requested bytes; `0` for manifest request |
 
-12. What download URL, domain, path, and protocol does firmware expect? Does
-    firmware validate the HTTPS/TLS certificate, or does it currently use
-    insecure TLS?
-13. Can firmware send custom HTTP headers such as `Authorization`, or must any
-    token be part of the URL?
-14. Does firmware need HTTP `Range`/resume support, or does it always download
-    the full file? What timeout, retry, and backoff behavior does it use if
-    download fails or power is lost?
-15. Does firmware require a specific response header (`Content-Length`, `ETag`,
-    `Content-Type`, etc.) or specific file naming?
-16. Does firmware expect binaries to come from a CDN/object store, or is a
-    server-hosted HTTPS URL acceptable? *(This is what we mean by “storage”:
-    where the uploaded firmware binaries live so the boards can download them.)*
+Firmware displays the running version as `major.minor.patch` (`major` 0-255,
+`minor` 0-255, `patch` 0-65535). Chunk data is capped by the server at **1024
+image bytes** regardless of a larger `max_len`; a smaller `max_len` is honored.
+Chunk payloads are `offset` (uint32 LE) followed by 1..1024 bytes. Requests at
+or beyond the image size, with `max_len = 0`, for an inactive/wrong session, or
+for a different slot are ignored.
 
-## 5. Integrity, flashing, and rollback
+### 120-byte signed manifest
 
-17. What security checks does firmware perform: SHA-256/MD5 checksum, signed
-    firmware/manifest, pinned public key, secure boot, anti-rollback? Does it
-    accept unsigned firmware?
-18. If signing is used, which algorithm and key format does firmware expect,
-    and how is the public key provisioned?
-19. How does flashing work: dual-bank/OTA partition, automatic rollback on
-    failed boot? Does firmware allow downgrades or only newer versions?
-20. When and how does firmware report success or failure — before or after
-    reboot? What exact status values, progress format, and error messages should
-    the server expect?
-21. Does the update reboot the board or interrupt device control? Is there any
-    maintenance-window or safety requirement?
-22. How should a failed or bricked board be recovered?
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 8 | Magic | ASCII `CTOTAM1\0` |
+| 8 | 4 | `key_id` | uint32 LE; first four bytes of SHA-256 over the 65-byte uncompressed P-256 public point, read as LE |
+| 12 | 2 | `hw_rev` | uint16 LE; must be `1` |
+| 14 | 2 | Flags | uint16 LE; only bit 0 (`0x0001`, allow downgrade hint) is valid; other bits rejected |
+| 16 | 4 | Packed version | uint32 LE |
+| 20 | 4 | Image size | uint32 LE |
+| 24 | 32 | Image SHA-256 | Raw 32-byte digest |
+| 56 | 64 | ECDSA P-256 signature | Raw `r \|\| s` (IEEE P1363) over SHA-256 of bytes 0-55 |
 
-## 6. Status reporting and testing
+The server never creates or re-signs manifests: it stores and serves the exact
+120-byte manifest uploaded by an admin.
 
-23. What exact MQTT topic/HTTP endpoint should firmware use for progress and
-    final status, and what JSON schema? Does firmware report the new version
-    after reboot?
-24. Is there a test/staging board and test firmware binary available so we can
-    validate OTA end-to-end before production? Who owns it?
-25. Are there any other constraints we should know about: memory limits, TLS
-    stack, MQTT payload size, HTTP client behavior, interaction with the
-    existing configuration `POST /set` flow, or assumptions in Mahmoud’s OTA
-    preparation?
+### Limits and validation
 
-## For Instinct
+| Item | Rule |
+|---|---|
+| Hardware revision | `hw_rev = 1` only |
+| Maximum image size | 520,192 bytes (`0x7F000`), non-zero, multiple of 4 |
+| Chunk size | 1..1024 image bytes per response |
+| Upload files | Exactly three same-base-name files: `<name>.bin`, `<name>.manifest`, `<name>.json` |
+| Metadata JSON required fields | `hw_rev`, `slot` (`"A"`/`"B"`/`0`/`1`), `version_packed`, `size`, `sha256`, `key_id` |
+| Metadata cross-checks | JSON must match manifest and `.bin` length/SHA-256/key id; unknown JSON fields are ignored |
+| Signature verification | Required whenever `OTA_MANIFEST_PUBLIC_KEY` is configured; invalid signature/key id/unsupported key is rejected |
+| Duplicate release | Same `(hw_rev, slot, version_packed)` is rejected with `409` |
 
-Since OTA is admin-only for now, do you need any app-side OTA status or trigger
-screens, or should everything stay in the admin tools? If you want status
-visible in the app, tell us what data you would need.
+The public key may be PEM (`BEGIN PUBLIC KEY`) or a 65-byte uncompressed P-256
+point in hex (64-byte `x || y` also accepted). Production should configure
+`OTA_MANIFEST_PUBLIC_KEY` with the firmware signing public key once available;
+without it, uploads are structurally validated but signatures are not checked.
 
-Please forward Mahmoud’s answers and any existing OTA documents/code. If there
-is no fixed firmware contract yet, we can draft one from his requirements and
-send it back for confirmation.
+## 3. Serving, triggers, and completion
 
-Thanks.
+- A release is selected as the newest `version_packed` for the exact
+  `(hw_rev, slot)` requested by the board. Slots A and B are isolated.
+- Uploaded artifacts live on the persistent `ota-releases` volume (container
+  path `/app/ota-releases`, override with `OTA_RELEASES_DIR`). MongoDB stores
+  only release metadata in `OtaRelease`. Stored manifest and image are re-read
+  and re-verified on every serve; a tampered/corrupted/missing file is refused
+  with silence.
+- An admin trigger publishes `ota/check` immediately for an online board. For
+  an offline board one pending trigger is stored per room and replayed once
+  when that board next sends `diag`. Repeated triggers within the cooldown
+  reuse the existing trigger (`OTA_TRIGGER_COOLDOWN_MS`, default 5000 ms).
+- Completion is inferred **only** from `diag`: when the board reports `fw`
+  matching the served release version and `slot` matching the served slot, the
+  server records completion on the release observation and clears the active
+  session. `diag` with a non-matching `fw` or slot does not complete it and
+  clears any active transfer session because a new `diag` follows auth.
+- Active transfer sessions expire after inactivity (`OTA_SESSION_IDLE_TIMEOUT_MS`,
+  default 120000 ms). Duplicate manifest requests while the same session is
+  active resend the manifest and reuse the session.
+- Manifest flags are stored and surfaced for firmware policy; the server always
+  selects the newest version for the slot and does not itself decide downgrade
+  eligibility.
+
+## 4. Admin tools
+
+### AdminJS page (session-authenticated)
+
+- Page: `/admin/pages/ota` (login through `/admin/login`).
+- Page API: `/admin/api/pages/ota` (same admin session cookie).
+- Capabilities: list releases, upload the three release files, trigger one or
+  more room IDs, inspect active sessions/pending triggers/recent triggers/board
+  observations, filter status by room ID, and delete a release.
+- The page handler re-checks the `User` document on every request, so only an
+  active admin account can use it. Uploads are sent as multipart fields `bin`,
+  `manifest`, and `json`; temporary upload files are removed after each request.
+
+### Admin REST endpoints (Bearer JWT, admin role)
+
+All endpoints are under `/admin/dashboard/ota` and require an admin bearer
+token (`401` unauthenticated, `403` non-admin):
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/releases` | Upload multipart `.bin`, `.manifest`, `.json` (`201`) |
+| `GET` | `/releases?hw_rev=&slot=` | List releases |
+| `GET` | `/releases/:id` | Get one release |
+| `DELETE` | `/releases/:id` | Delete release metadata and stored files |
+| `POST` | `/trigger` | Body `{ roomId }` or `{ roomIds: [...] }`; triggers a check |
+| `GET` | `/status?roomId=` | Sessions, pending/recent triggers, observations, limits |
+| `GET` | `/status/:roomId` | Same status for one room |
+
+Swagger UI/JSON under `/api-docs` is disabled in production/deployment and
+returns `404` at nginx as well. It remains a development aid only.
+
+## 5. Validation status
+
+- `npm run test:ota` covers the 18-byte request and 120-byte manifest codecs,
+  ECDSA verification, strict upload validation, release selection/slot
+  isolation, chunk offsets and byte fidelity, corrupted-file refusal, triggers
+  and offline replay, session timeout, `diag` completion, AdminJS page handler
+  authorization/CRUD/temp-file cleanup, board ACL boundaries, and QoS 1 /
+  `retain=false` publishes.
+- `npm run test:room-local-key` and the rest/local-key/MQTT provisioning suites
+  remain green alongside OTA.
+- Production checks after deployment: `/health/ready` returns `200`,
+  `/api-docs*` returns `404`, unauthenticated OTA admin REST returns `401`,
+  AdminJS OTA page requires an admin session, and the `ota-releases` volume is
+  mounted.
+- Not yet run: physical board/bench OTA end-to-end and failure-path testing
+  (power loss, corrupt flash, rollback) — non-blocking for server deployment.
+  No mobile-app OTA UI is included; tell us if the app needs status/trigger
+  screens.
