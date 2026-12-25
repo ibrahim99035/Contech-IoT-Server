@@ -18,8 +18,12 @@
 const path = require('path');
 const crypto = require('crypto');
 
+const mongoose = require('mongoose');
+
 const Room = require('../models/Room');
 const OtaRelease = require('../models/OtaRelease');
+const OtaRoomState = require('../models/OtaRoomState');
+const OtaPendingTrigger = require('../models/OtaPendingTrigger');
 const logger = require('../config/logger');
 const {
   SUPPORTED_HW_REV,
@@ -51,6 +55,7 @@ const { roomEspConnections, roomPresenceClients } = require('../mqtt/context');
 
 const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 120000;
 const DEFAULT_TRIGGER_COOLDOWN_MS = 5000;
+const DEFAULT_PENDING_TRIGGER_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_TRIGGER_BATCH = 200;
 const MAX_JSON_METADATA_BYTES = 256 * 1024;
 const OBJECT_ID_PATTERN = /^[0-9a-f]{24}$/i;
@@ -65,12 +70,158 @@ class OtaServiceError extends Error {
   }
 }
 
-// ── In-memory runtime state ──────────────────────────────────────────────────
+// ── Runtime state (write-through to MongoDB) ────────────────────────────────
+// Maps act as the in-process working set; sessions, pending triggers, recent
+// trigger cooldowns and observations are persisted in MongoDB so an API
+// container restart/deploy does not lose an in-flight transfer or offline trigger.
 const sessions = new Map(); // roomId -> active OTA session
 const pendingTriggers = new Map(); // roomId -> one pending offline trigger
 const recentTriggers = new Map(); // roomId -> most recent trigger for cooldown/reuse
 const observations = new Map(); // roomId -> latest request/diag/served/completion
 let triggerSequence = 0;
+let stateLoaded = false;
+let stateLoadingPromise = null;
+let persistenceChain = Promise.resolve();
+
+function enqueuePersistence(task) {
+  const run = persistenceChain.catch(() => {}).then(task);
+  persistenceChain = run.catch(() => {});
+  return run;
+}
+
+function serializeSession(session) {
+  if (!session) return null;
+  const copy = { ...session };
+  delete copy.manifestBuffer;
+  copy.servedOffsets = Array.from(
+    session.servedOffsets instanceof Map ? session.servedOffsets.entries() : []
+  );
+  return copy;
+}
+
+function deserializeSession(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const servedOffsets = new Map();
+  if (Array.isArray(raw.servedOffsets)) {
+    for (const pair of raw.servedOffsets) {
+      if (Array.isArray(pair) && pair.length === 2) {
+        servedOffsets.set(Number(pair[0]), Number(pair[1]));
+      }
+    }
+  } else if (raw.servedOffsets && typeof raw.servedOffsets === 'object') {
+    for (const [offset, length] of Object.entries(raw.servedOffsets)) {
+      servedOffsets.set(Number(offset), Number(length));
+    }
+  }
+  return {
+    ...raw,
+    manifestBuffer: null,
+    imageIdentity: raw.imageIdentity && typeof raw.imageIdentity === 'object'
+      ? raw.imageIdentity
+      : null,
+    servedOffsets
+  };
+}
+
+function pendingFromDocument(doc) {
+  return {
+    triggerId: String(doc.triggerId),
+    roomId: String(doc.roomId),
+    boardId: String(doc.boardId),
+    createdAt: new Date(doc.createdAt).toISOString(),
+    expiresAt: new Date(doc.expiresAt).toISOString(),
+    requestedBy: doc.requestedBy ? String(doc.requestedBy) : null
+  };
+}
+
+async function ensureStateLoaded() {
+  if (stateLoaded) return;
+  if (!stateLoadingPromise) {
+    stateLoadingPromise = (async () => {
+      const now = Date.now();
+      const [roomDocs, pendingDocs] = await Promise.all([
+        OtaRoomState.find({}).lean(),
+        OtaPendingTrigger.find({ expiresAt: { $gt: new Date(now) } }).lean()
+      ]);
+      if (stateLoaded) return;
+      for (const doc of roomDocs) {
+        const roomId = String(doc.roomId);
+        if (doc.session) {
+          const session = deserializeSession(doc.session);
+          if (session) sessions.set(roomId, session);
+        }
+        if (doc.recentTrigger) recentTriggers.set(roomId, { ...doc.recentTrigger });
+        if (doc.observation) observations.set(roomId, { ...doc.observation });
+      }
+      for (const doc of pendingDocs) {
+        pendingTriggers.set(String(doc.roomId), pendingFromDocument(doc));
+      }
+      stateLoaded = true;
+      await OtaPendingTrigger.deleteMany({ expiresAt: { $lte: new Date(now) } }).catch((error) => {
+        logger.warn('Could not clean expired OTA pending triggers during load', {
+          error: error.message
+        });
+      });
+    })();
+    try {
+      await stateLoadingPromise;
+    } finally {
+      stateLoadingPromise = null;
+    }
+  } else {
+    await stateLoadingPromise;
+  }
+}
+
+function persistRoomState(roomId) {
+  const key = String(roomId);
+  return enqueuePersistence(async () => {
+    const session = sessions.get(key);
+    const recentTrigger = recentTriggers.get(key);
+    const observation = observations.get(key);
+    if (!session && !recentTrigger && !observation) {
+      await OtaRoomState.deleteOne({ roomId: key });
+      return;
+    }
+    await OtaRoomState.updateOne(
+      { roomId: key },
+      {
+        $set: {
+          roomId: key,
+          session: session ? serializeSession(session) : null,
+          recentTrigger: recentTrigger ? { ...recentTrigger } : null,
+          observation: observation ? { ...observation } : null
+        }
+      },
+      { upsert: true }
+    );
+  });
+}
+
+function persistPendingTrigger(roomId) {
+  const key = String(roomId);
+  return enqueuePersistence(async () => {
+    const pending = pendingTriggers.get(key);
+    if (!pending) {
+      await OtaPendingTrigger.deleteOne({ roomId: key });
+      return;
+    }
+    await OtaPendingTrigger.updateOne(
+      { roomId: key },
+      {
+        $set: {
+          roomId: key,
+          triggerId: pending.triggerId,
+          boardId: pending.boardId,
+          createdAt: new Date(pending.createdAt),
+          expiresAt: new Date(pending.expiresAt),
+          requestedBy: pending.requestedBy || null
+        }
+      },
+      { upsert: true }
+    );
+  });
+}
 
 function positiveIntEnv(name, defaultValue) {
   const raw = Number(process.env[name]);
@@ -83,6 +234,10 @@ function getSessionIdleTimeoutMs() {
 
 function getTriggerCooldownMs() {
   return positiveIntEnv('OTA_TRIGGER_COOLDOWN_MS', DEFAULT_TRIGGER_COOLDOWN_MS);
+}
+
+function getPendingTriggerTtlMs() {
+  return positiveIntEnv('OTA_PENDING_TRIGGER_TTL_MS', DEFAULT_PENDING_TRIGGER_TTL_MS);
 }
 
 function nextTriggerId(now = Date.now()) {
@@ -101,7 +256,8 @@ function updateObservation(roomId, patch) {
   return observations.get(key);
 }
 
-function pruneExpiredSessions(now = Date.now()) {
+async function pruneExpiredSessions(now = Date.now()) {
+  await ensureStateLoaded();
   const timeout = getSessionIdleTimeoutMs();
   let removed = 0;
   for (const [roomId, session] of sessions.entries()) {
@@ -113,6 +269,26 @@ function pruneExpiredSessions(now = Date.now()) {
         sessionId: session.id,
         idleMs: now - session.lastActivityAt
       });
+      await persistRoomState(roomId);
+    }
+  }
+  return removed;
+}
+
+async function pruneExpiredPendingTriggers(now = Date.now()) {
+  await ensureStateLoaded();
+  let removed = 0;
+  for (const [roomId, pending] of pendingTriggers.entries()) {
+    const expiresAt = Date.parse(pending.expiresAt);
+    if (!Number.isFinite(expiresAt) || expiresAt <= now) {
+      pendingTriggers.delete(roomId);
+      removed += 1;
+      logger.info('OTA pending trigger expired', {
+        roomId,
+        triggerId: pending.triggerId,
+        expiresAt: pending.expiresAt
+      });
+      await persistPendingTrigger(roomId);
     }
   }
   return removed;
@@ -141,12 +317,37 @@ function sessionSummary(session) {
   };
 }
 
-function resetOtaState() {
+async function resetOtaState() {
   sessions.clear();
   pendingTriggers.clear();
   recentTriggers.clear();
   observations.clear();
   triggerSequence = 0;
+  stateLoaded = true;
+  stateLoadingPromise = null;
+  if (mongoose.connection.readyState !== 1) return;
+  await enqueuePersistence(async () => {
+    await Promise.all([
+      OtaRoomState.deleteMany({}),
+      OtaPendingTrigger.deleteMany({})
+    ]);
+  });
+}
+
+/**
+ * Drop the in-process cache and reload persisted state from MongoDB. Used to
+ * verify that a deploy/restart preserves active sessions and pending triggers.
+ */
+async function reloadOtaState() {
+  await persistenceChain.catch(() => {});
+  sessions.clear();
+  pendingTriggers.clear();
+  recentTriggers.clear();
+  observations.clear();
+  triggerSequence = 0;
+  stateLoaded = false;
+  stateLoadingPromise = null;
+  await ensureStateLoaded();
 }
 
 function isBoardOnline(roomId) {
@@ -539,12 +740,18 @@ async function getReleaseById(id) {
   return releaseToJson(release);
 }
 
-function dropSessionsForRelease(releaseId) {
+async function dropSessionsForRelease(releaseId) {
+  await ensureStateLoaded();
   const key = String(releaseId);
+  const removedRooms = [];
   for (const [roomId, session] of sessions.entries()) {
     if (session.releaseId === key) {
       sessions.delete(roomId);
+      removedRooms.push(roomId);
     }
+  }
+  for (const roomId of removedRooms) {
+    await persistRoomState(roomId);
   }
 }
 
@@ -556,7 +763,7 @@ async function deleteRelease(id) {
   if (!deleted) {
     throw new OtaServiceError('OTA release not found', 404, 'OTA_RELEASE_NOT_FOUND');
   }
-  dropSessionsForRelease(deleted._id);
+  await dropSessionsForRelease(deleted._id);
   await removeReleaseFiles(deleted.storage_key);
   logger.info('OTA release deleted', {
     releaseId: String(deleted._id),
@@ -570,9 +777,11 @@ async function deleteRelease(id) {
 // ── Board request / diag handling ────────────────────────────────────────────
 
 async function handleManifestRequest({ roomId, boardId, frame }) {
-  pruneExpiredSessions();
   const roomKey = String(roomId);
   const now = Date.now();
+  await ensureStateLoaded();
+  await pruneExpiredSessions(now);
+  const finish = (result) => persistRoomState(roomKey).then(() => result);
 
   updateObservation(roomKey, {
     lastRequest: {
@@ -587,7 +796,7 @@ async function handleManifestRequest({ roomId, boardId, frame }) {
   });
 
   if (frame.hwRev !== SUPPORTED_HW_REV) {
-    return { answered: false, reason: 'unsupported-hw-rev' };
+    return finish({ answered: false, reason: 'unsupported-hw-rev' });
   }
 
   const release = await selectLatestRelease(frame.hwRev, frame.slot);
@@ -595,7 +804,7 @@ async function handleManifestRequest({ roomId, boardId, frame }) {
     // No release for this exact pair: answer nothing. Drop a stale session so
     // the board cannot keep receiving chunks for a removed/wrong slot.
     sessions.delete(roomKey);
-    return { answered: false, reason: 'no-release' };
+    return finish({ answered: false, reason: 'no-release' });
   }
 
   let verified;
@@ -620,7 +829,7 @@ async function handleManifestRequest({ roomId, boardId, frame }) {
     if (existing && existing.releaseId === String(release._id)) {
       sessions.delete(roomKey);
     }
-    return { answered: false, reason: 'release-corrupted' };
+    return finish({ answered: false, reason: 'release-corrupted' });
   }
 
   const releaseVersion = verified.manifest.versionPacked >>> 0;
@@ -649,12 +858,12 @@ async function handleManifestRequest({ roomId, boardId, frame }) {
       runningVersion: formatVersion(runningVersion),
       allowDowngrade
     });
-    return {
+    return finish({
       answered: false,
       reason,
       runningVersionPacked: runningVersion,
       releaseVersionPacked: releaseVersion
-    };
+    });
   }
 
   let session = sessions.get(roomKey);
@@ -704,8 +913,11 @@ async function handleManifestRequest({ roomId, boardId, frame }) {
 
   const published = await otaPublisher.publishOtaManifest(boardId, verified.manifestBuffer);
   if (!published) {
-    if (createdSession) sessions.delete(roomKey);
-    return { answered: false, reason: 'mqtt-unavailable', sessionId: session.id };
+    if (createdSession && sessions.get(roomKey) === session) sessions.delete(roomKey);
+    return finish({ answered: false, reason: 'mqtt-unavailable', sessionId: session.id });
+  }
+  if (sessions.get(roomKey) !== session) {
+    return finish({ answered: false, reason: 'session-replaced', sessionId: session.id });
   }
 
   if (createdSession) {
@@ -736,19 +948,21 @@ async function handleManifestRequest({ roomId, boardId, frame }) {
     hwRev: frame.hwRev
   });
 
-  return {
+  return finish({
     answered: true,
     sessionId: session.id,
     reused,
     releaseId: session.releaseId,
     versionPacked: session.version_packed
-  };
+  });
 }
 
 async function handleChunkRequest({ roomId, boardId, frame }) {
-  pruneExpiredSessions();
   const roomKey = String(roomId);
   const now = Date.now();
+  await ensureStateLoaded();
+  await pruneExpiredSessions(now);
+  const finish = (result) => persistRoomState(roomKey).then(() => result);
 
   updateObservation(roomKey, {
     lastRequest: {
@@ -764,19 +978,19 @@ async function handleChunkRequest({ roomId, boardId, frame }) {
 
   const session = sessions.get(roomKey);
   if (!session) {
-    return { answered: false, reason: 'no-session' };
+    return finish({ answered: false, reason: 'no-session' });
   }
   if (session.hw_rev !== frame.hwRev || session.slot !== frame.slot) {
-    return { answered: false, reason: 'session-mismatch' };
+    return finish({ answered: false, reason: 'session-mismatch' });
   }
   if (frame.maxLen <= 0 || frame.offset >= session.size) {
-    return { answered: false, reason: 'out-of-range' };
+    return finish({ answered: false, reason: 'out-of-range' });
   }
 
   const remaining = session.size - frame.offset;
   const length = Math.min(frame.maxLen, MAX_CHUNK_BYTES, remaining);
   if (length <= 0) {
-    return { answered: false, reason: 'empty-chunk' };
+    return finish({ answered: false, reason: 'empty-chunk' });
   }
 
   let imageChunk;
@@ -803,19 +1017,19 @@ async function handleChunkRequest({ roomId, boardId, frame }) {
         at: new Date(now).toISOString()
       }
     });
-    return { answered: false, reason: 'release-corrupted' };
+    return finish({ answered: false, reason: 'release-corrupted' });
   }
   if (sessions.get(roomKey) !== session) {
-    return { answered: false, reason: 'session-replaced' };
+    return finish({ answered: false, reason: 'session-replaced' });
   }
 
   const payload = buildChunkPayload(frame.offset, imageChunk);
   const published = await otaPublisher.publishOtaChunk(boardId || session.boardId, payload);
   if (!published) {
-    return { answered: false, reason: 'mqtt-unavailable' };
+    return finish({ answered: false, reason: 'mqtt-unavailable' });
   }
   if (sessions.get(roomKey) !== session) {
-    return { answered: false, reason: 'session-replaced' };
+    return finish({ answered: false, reason: 'session-replaced' });
   }
 
   session.boardId = boardId || session.boardId;
@@ -850,20 +1064,22 @@ async function handleChunkRequest({ roomId, boardId, frame }) {
     }
   });
 
-  return {
+  return finish({
     answered: true,
     sessionId: session.id,
     offset: frame.offset,
     length,
     bytesServed: session.bytesServed,
     fullyServed: session.bytesServed >= session.size
-  };
+  });
 }
 
 async function handleDiag({ roomId, boardId, payload }) {
-  pruneExpiredSessions();
   const roomKey = String(roomId);
   const now = Date.now();
+  await ensureStateLoaded();
+  await pruneExpiredSessions(now);
+  await pruneExpiredPendingTriggers(now);
 
   // diag is published right after a successful room authentication; mark the
   // board online in runtime state even if the auth event was handled before a
@@ -932,11 +1148,13 @@ async function handleDiag({ roomId, boardId, payload }) {
   const clearedSession = completion ? sessions.delete(roomKey) : false;
 
   let pendingTriggerId = null;
+  let pendingChanged = false;
   const pending = pendingTriggers.get(roomKey);
   if (pending) {
     const published = await otaPublisher.publishOtaCheck(boardId, '1');
     if (published) {
       pendingTriggers.delete(roomKey);
+      pendingChanged = true;
       recentTriggers.set(roomKey, { triggerId: pending.triggerId, at: now, online: true });
       updateObservation(roomKey, {
         lastTrigger: {
@@ -967,6 +1185,9 @@ async function handleDiag({ roomId, boardId, payload }) {
     });
   }
 
+  if (pendingChanged) await persistPendingTrigger(roomKey);
+  await persistRoomState(roomKey);
+
   return {
     roomId: roomKey,
     boardId,
@@ -996,7 +1217,6 @@ async function handleOtaRequest({ roomId, boardId, rawMessage }) {
 // ── Admin trigger / status ───────────────────────────────────────────────────
 
 async function triggerRooms({ roomIds, requestedBy = null }) {
-  pruneExpiredSessions();
   if (!Array.isArray(roomIds) || roomIds.length === 0) {
     throw new OtaServiceError('Provide at least one room id to trigger', 400, 'OTA_TRIGGER_INVALID');
   }
@@ -1017,12 +1237,16 @@ async function triggerRooms({ roomIds, requestedBy = null }) {
     if (!uniqueRoomIds.includes(id)) uniqueRoomIds.push(id);
   }
 
+  const now = Date.now();
+  await ensureStateLoaded();
+  await pruneExpiredSessions(now);
+  await pruneExpiredPendingTriggers(now);
+
   const rooms = await Room.find({ _id: { $in: uniqueRoomIds } })
     .select('_id esp_id')
     .lean();
   const roomMap = new Map(rooms.map((room) => [String(room._id), room]));
   const cooldownMs = getTriggerCooldownMs();
-  const now = Date.now();
   const results = [];
 
   for (const roomId of uniqueRoomIds) {
@@ -1052,11 +1276,38 @@ async function triggerRooms({ roomIds, requestedBy = null }) {
       const triggerId = nextTriggerId(now);
       const published = await otaPublisher.publishOtaCheck(boardId, '1');
       if (!published) {
-        throw new OtaServiceError(
-          'MQTT broker is not connected; cannot trigger OTA',
-          503,
-          'OTA_MQTT_UNAVAILABLE'
-        );
+        const at = new Date(now).toISOString();
+        logger.warn('OTA trigger publish was not confirmed by the broker', {
+          roomId,
+          boardId,
+          triggerId
+        });
+        updateObservation(roomId, {
+          lastTrigger: {
+            triggerId,
+            at,
+            online: true,
+            published: false,
+            status: 'mqtt_unavailable',
+            source: 'admin',
+            requestedBy: requestedBy ? String(requestedBy) : null
+          },
+          lastError: {
+            code: 'OTA_MQTT_UNAVAILABLE',
+            message: 'MQTT broker did not confirm the OTA check publish',
+            at
+          }
+        });
+        await persistRoomState(roomId);
+        results.push({
+          roomId,
+          boardId,
+          status: 'mqtt_unavailable',
+          triggerId,
+          online: true,
+          published: false
+        });
+        continue;
       }
       pendingTriggers.delete(roomId);
       recentTriggers.set(roomId, { triggerId, at: now, online: true });
@@ -1068,8 +1319,11 @@ async function triggerRooms({ roomIds, requestedBy = null }) {
           published: true,
           source: 'admin',
           requestedBy: requestedBy ? String(requestedBy) : null
-        }
+        },
+        lastError: null
       });
+      await persistPendingTrigger(roomId);
+      await persistRoomState(roomId);
       results.push({
         roomId,
         boardId,
@@ -1088,6 +1342,7 @@ async function triggerRooms({ roomIds, requestedBy = null }) {
         at: now,
         online: false
       });
+      await persistRoomState(roomId);
       results.push({
         roomId,
         boardId,
@@ -1106,6 +1361,7 @@ async function triggerRooms({ roomIds, requestedBy = null }) {
       roomId,
       boardId,
       createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + getPendingTriggerTtlMs()).toISOString(),
       requestedBy: requestedBy ? String(requestedBy) : null
     };
     pendingTriggers.set(roomId, pending);
@@ -1121,13 +1377,16 @@ async function triggerRooms({ roomIds, requestedBy = null }) {
         requestedBy: pending.requestedBy
       }
     });
+    await persistPendingTrigger(roomId);
+    await persistRoomState(roomId);
     results.push({
       roomId,
       boardId,
       status: 'pending',
       triggerId,
       online: false,
-      published: false
+      published: false,
+      expiresAt: pending.expiresAt
     });
   }
 
@@ -1135,7 +1394,10 @@ async function triggerRooms({ roomIds, requestedBy = null }) {
 }
 
 async function getOtaStatus({ roomId } = {}) {
-  pruneExpiredSessions();
+  const now = Date.now();
+  await ensureStateLoaded();
+  await pruneExpiredSessions(now);
+  await pruneExpiredPendingTriggers(now);
   const filterRoom = roomId !== undefined && roomId !== null && roomId !== ''
     ? String(roomId)
     : null;
@@ -1195,7 +1457,8 @@ async function getOtaStatus({ roomId } = {}) {
       maxChunkBytes: MAX_CHUNK_BYTES,
       supportedHwRev: SUPPORTED_HW_REV,
       sessionIdleTimeoutMs: getSessionIdleTimeoutMs(),
-      triggerCooldownMs: getTriggerCooldownMs()
+      triggerCooldownMs: getTriggerCooldownMs(),
+      pendingTriggerTtlMs: getPendingTriggerTtlMs()
     }
   };
 }
@@ -1204,8 +1467,10 @@ module.exports = {
   OtaServiceError,
   DEFAULT_SESSION_IDLE_TIMEOUT_MS,
   DEFAULT_TRIGGER_COOLDOWN_MS,
+  DEFAULT_PENDING_TRIGGER_TTL_MS,
   getSessionIdleTimeoutMs,
   getTriggerCooldownMs,
+  getPendingTriggerTtlMs,
   uploadRelease,
   listReleases,
   getReleaseById,
@@ -1219,6 +1484,8 @@ module.exports = {
   getOtaStatus,
   isBoardOnline,
   pruneExpiredSessions,
+  pruneExpiredPendingTriggers,
   resetOtaState,
+  reloadOtaState,
   releaseToJson
 };

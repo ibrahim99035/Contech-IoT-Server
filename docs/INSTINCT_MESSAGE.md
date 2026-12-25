@@ -109,13 +109,17 @@ missing.
   per room; a file changed mid-transfer is refused and the session is dropped.
 - Every OTA publish uses QoS 1 with a broker confirmation callback. Trigger
   results report success only after broker acceptance (timeout
-  `OTA_PUBLISH_CONFIRM_TIMEOUT_MS`, default 5000 ms); if the broker rejects the
-  publish, an online trigger returns `503` (`OTA_MQTT_UNAVAILABLE`) and a
-  manifest/chunk response is simply not sent.
+  `OTA_PUBLISH_CONFIRM_TIMEOUT_MS`, default 5000 ms). If the broker rejects an
+  online trigger publish, that room's result is recorded as
+  `mqtt_unavailable` with `published: false` and the rest of a multi-room
+  batch still runs; a manifest/chunk response is simply not sent.
 - An admin trigger publishes `ota/check` immediately for an online board. For
   an offline board one pending trigger is stored per room and replayed once
   when that board next sends `diag`. Repeated triggers within the cooldown
   reuse the existing trigger (`OTA_TRIGGER_COOLDOWN_MS`, default 5000 ms).
+  Pending triggers expire after `OTA_PENDING_TRIGGER_TTL_MS` (default 86400000
+  ms / 24 h) and are not replayed after expiry. Expired entries are pruned
+  before status/trigger/diag handling and by a MongoDB TTL index.
 - Completion is inferred **only** from `diag`: when the board reports `fw`
   matching the served release version and `slot` matching the served slot, the
   server records completion on the release observation and clears the active
@@ -125,6 +129,12 @@ missing.
   default 120000 ms). Duplicate manifest requests while the same session is
   active resend the manifest and reuse the session; a request for a different
   release/slot replaces the session.
+- Active sessions, pending triggers, recent-trigger cooldown state and board
+  observations are persisted in MongoDB (`OtaRoomState` and
+  `OtaPendingTrigger`) so they survive an API restart/deployment or a
+  mid-update restart. On boot the state is loaded lazily on the first OTA
+  request/status call and expired sessions/pending triggers are pruned before
+  use.
 
 ## 4. Admin tools
 
@@ -163,10 +173,12 @@ returns `404` at nginx as well. It remains a development aid only.
   mandatory ECDSA verification, fail-closed missing/invalid key rejection,
   strict upload validation, version/downgrade policy, release selection/slot
   isolation, disk-backed chunk offsets and byte fidelity, corrupted-file and
-  mid-transfer tamper refusal, broker-confirmed publishes, triggers and offline
-  replay, non-completion `diag` session retention, matching-completion clearing,
-  session timeout, AdminJS page handler authorization/CRUD/temp-file cleanup,
-  board ACL boundaries, and QoS 1 / `retain=false` publishes.
+  mid-transfer tamper refusal, broker-confirmed publishes, per-room trigger
+  failure isolation, triggers and offline replay with TTL expiry, persisted
+  session/pending-trigger reload across restarts, non-completion `diag` session
+  retention, matching-completion clearing, session timeout, AdminJS page
+  handler authorization/CRUD/temp-file cleanup, board ACL boundaries, and
+  QoS 1 / `retain=false` publishes.
 - `npm run test:room-local-key` and the rest/local-key/MQTT provisioning suites
   remain green alongside OTA.
 - Production checks after deployment: `/health/ready` returns `200`,

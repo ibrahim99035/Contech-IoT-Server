@@ -550,6 +550,7 @@ const OtaPage = () => {
                     </Text>
                     <Text color="grey60" style={{ fontSize: 11 }}>
                       {pending.triggerId} · created {formatDate(pending.createdAt)}
+                      {pending.expiresAt ? ` · expires ${formatDate(pending.expiresAt)}` : ''}
                     </Text>
                   </Row>
                 ))}
@@ -606,6 +607,9 @@ const OtaPage = () => {
                     <Text color="grey60" style={{ fontSize: 11 }}>
                       trigger: {observation.lastTrigger.triggerId} ({observation.lastTrigger.source || 'admin'})
                       {observation.lastTrigger.pending ? ' · pending' : ''}
+                      {observation.lastTrigger.status === 'mqtt_unavailable'
+                        ? ' · mqtt unavailable'
+                        : ''}
                       {' · '}{formatDate(observation.lastTrigger.at)}
                     </Text>
                   ) : null}

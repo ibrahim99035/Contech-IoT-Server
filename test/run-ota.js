@@ -42,6 +42,7 @@ process.env.OTA_RELEASES_DIR = OTA_DIR;
 delete process.env.OTA_MANIFEST_PUBLIC_KEY;
 delete process.env.OTA_SESSION_IDLE_TIMEOUT_MS;
 delete process.env.OTA_TRIGGER_COOLDOWN_MS;
+delete process.env.OTA_PENDING_TRIGGER_TTL_MS;
 delete process.env.OTA_PUBLISH_CONFIRM_TIMEOUT_MS;
 
 const { startServer, stopServer } = require('./lib/bootstrap');
@@ -50,6 +51,7 @@ const User = require('../src/models/User');
 const Apartment = require('../src/models/Apartment');
 const Room = require('../src/models/Room');
 const OtaRelease = require('../src/models/OtaRelease');
+const OtaPendingTrigger = require('../src/models/OtaPendingTrigger');
 const { context, roomEspConnections } = require('../src/mqtt/context');
 const { handleMessage } = require('../src/mqtt/messageRouter');
 const { SUBSCRIPTIONS } = require('../src/mqtt/topics');
@@ -342,7 +344,7 @@ async function main() {
     Room.deleteMany({}),
     OtaRelease.deleteMany({})
   ]);
-  otaService.resetOtaState();
+  await otaService.resetOtaState();
   roomEspConnections.clear();
 
   const admin = await User.create({
@@ -502,6 +504,7 @@ async function main() {
 
   // ── 2. Admin auth ────────────────────────────────────────────────────────
   let response = await request(PORT, 'GET', '/admin/dashboard/ota/releases', null, null);
+  let statusResponse;
   record('OTA admin endpoints require authentication', response.statusCode === 401);
   response = await request(PORT, 'GET', '/admin/dashboard/ota/releases', null, customerToken);
   record('OTA admin endpoints reject non-admin users', response.statusCode === 403);
@@ -894,7 +897,7 @@ async function main() {
 
   // Duplicate manifest request reuses one session (idempotent manifest retry).
   clearPublished();
-  otaService.resetOtaState();
+  await otaService.resetOtaState();
   await inject(
     boardTopic(roomC.esp_id, 'ota/req'),
     makeManifestFrame({ slot: 0, hwRev: 1, versionPacked: 0x02000002 })
@@ -1030,7 +1033,7 @@ async function main() {
 
   // ── 6. Triggers, cooldown and offline diag replay ────────────────────────
   clearPublished();
-  otaService.resetOtaState();
+  await otaService.resetOtaState();
   roomEspConnections.clear();
   roomEspConnections.set(String(roomA._id), new Set([roomA.esp_id]));
   response = await request(PORT, 'POST', '/admin/dashboard/ota/trigger', {
@@ -1061,7 +1064,7 @@ async function main() {
   // Broker confirmation: trigger must wait for the QoS 1 publish callback and
   // must not report success when the broker rejects the publish.
   clearPublished();
-  otaService.resetOtaState();
+  await otaService.resetOtaState();
   roomEspConnections.clear();
   roomEspConnections.set(String(roomA._id), new Set([roomA.esp_id]));
   const originalFakePublish = context.client.publish;
@@ -1095,22 +1098,41 @@ async function main() {
       && publishedFor(checkTopicA).length === 1);
 
   clearPublished();
-  otaService.resetOtaState();
+  await otaService.resetOtaState();
   roomEspConnections.set(String(roomA._id), new Set([roomA.esp_id]));
+  roomEspConnections.set(String(roomD._id), new Set([roomD.esp_id]));
   context.client.publish = (topic, payload, options, callback) => {
     const buffer = Buffer.isBuffer(payload) ? Buffer.from(payload) : Buffer.from(String(payload));
     published.push({ topic, payload: buffer, options: options || {} });
-    callback(new Error('broker rejected publish'));
+    if (topic === checkTopicA) callback(new Error('broker rejected publish'));
+    else callback(null);
     return true;
   };
   response = await request(PORT, 'POST', '/admin/dashboard/ota/trigger', {
-    roomId: roomA._id.toString()
+    roomIds: [roomA._id.toString(), roomD._id.toString()]
   }, adminToken);
-  record('online trigger reports 503 when the broker rejects the publish',
-    response.statusCode === 503 && response.body.code === 'OTA_MQTT_UNAVAILABLE');
+  const failedResultA = response.body.data
+    && response.body.data.results.find((entry) => entry.roomId === roomA._id.toString());
+  const succeededResultD = response.body.data
+    && response.body.data.results.find((entry) => entry.roomId === roomD._id.toString());
+  const checkTopicD = boardTopic(roomD.esp_id, 'ota/check');
+  statusResponse = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomA._id}`, null, adminToken
+  );
+  record('one failed publish reports mqtt_unavailable and the batch continues',
+    response.statusCode === 200
+      && failedResultA
+      && failedResultA.status === 'mqtt_unavailable'
+      && failedResultA.published === false
+      && succeededResultD
+      && succeededResultD.status === 'triggered'
+      && succeededResultD.published === true
+      && publishedFor(checkTopicD).length === 1
+      && statusResponse.body.data.observations[0].lastError
+      && statusResponse.body.data.observations[0].lastError.code === 'OTA_MQTT_UNAVAILABLE');
 
   clearPublished();
-  otaService.resetOtaState();
+  await otaService.resetOtaState();
   context.client.publish = originalFakePublish;
   // Offline room stores one pending trigger; diag replays check once.
   clearPublished();
@@ -1129,10 +1151,24 @@ async function main() {
       && publishedFor(checkTopicB).length === 0
       && batchResults.some((entry) => entry.roomId === '64b000000000000000000099' && entry.status === 'not_found'));
 
-  let statusResponse = await request(
+  statusResponse = await request(
     PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomB._id}`, null, adminToken
   );
-  record('status shows pending offline trigger',
+  const storedPendingB = await OtaPendingTrigger.findOne({ roomId: String(roomB._id) }).lean();
+  record('status shows pending offline trigger persisted with an expiry',
+    statusResponse.statusCode === 200
+      && statusResponse.body.data.pendingTriggers.length === 1
+      && statusResponse.body.data.pendingTriggers[0].triggerId === pendingResultB.triggerId
+      && statusResponse.body.data.pendingTriggers[0].expiresAt
+      && storedPendingB
+      && storedPendingB.triggerId === pendingResultB.triggerId
+      && storedPendingB.expiresAt.getTime() > Date.now());
+
+  await otaService.reloadOtaState();
+  statusResponse = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomB._id}`, null, adminToken
+  );
+  record('pending offline trigger survives a runtime state reload',
     statusResponse.statusCode === 200
       && statusResponse.body.data.pendingTriggers.length === 1
       && statusResponse.body.data.pendingTriggers[0].triggerId === pendingResultB.triggerId);
@@ -1171,6 +1207,33 @@ async function main() {
     pendingC.status === 'pending'
       && response.body.data.results[0].status === 'reused'
       && response.body.data.results[0].triggerId === pendingC.triggerId);
+
+  // Pending triggers expire and are not replayed after their TTL.
+  process.env.OTA_PENDING_TRIGGER_TTL_MS = '60';
+  await otaService.resetOtaState();
+  roomEspConnections.clear();
+  clearPublished();
+  response = await request(PORT, 'POST', '/admin/dashboard/ota/trigger', {
+    roomId: roomC._id.toString()
+  }, adminToken);
+  const expiringPendingC = response.body.data.results[0];
+  await sleep(140);
+  clearPublished();
+  await inject(boardTopic(roomC.esp_id, 'diag'), JSON.stringify({
+    fw: '2.0.2', slot: 'A', hw: 1, ota: 'idle'
+  }));
+  statusResponse = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomC._id}`, null, adminToken
+  );
+  record('expired pending trigger is pruned and not replayed on diag',
+    expiringPendingC.status === 'pending'
+      && expiringPendingC.expiresAt
+      && publishedFor(boardTopic(roomC.esp_id, 'ota/check')).length === 0
+      && statusResponse.body.data.pendingTriggers.length === 0
+      && (await OtaPendingTrigger.countDocuments({ roomId: String(roomC._id) })) === 0);
+  delete process.env.OTA_PENDING_TRIGGER_TTL_MS;
+  await otaService.resetOtaState();
+  roomEspConnections.clear();
 
   // ── 7. Diag completion is the only completion signal ─────────────────────
   // Ensure roomA has served release A fully (previous section did; status may
@@ -1244,10 +1307,9 @@ async function main() {
   record('diag clears the active transfer session for the room',
     statusResponse.body.data.sessions.length === 0);
 
-  // ── 8. Session idle timeout ──────────────────────────────────────────────
-  process.env.OTA_SESSION_IDLE_TIMEOUT_MS = '80';
+  // ── 8. Session persistence and idle timeout ──────────────────────────────
   clearPublished();
-  otaService.resetOtaState();
+  await otaService.resetOtaState();
   await inject(
     boardTopic(roomD.esp_id, 'ota/req'),
     makeManifestFrame({ slot: 1, hwRev: 1, versionPacked: 0x02000002 })
@@ -1256,6 +1318,26 @@ async function main() {
     PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomD._id}`, null, adminToken
   );
   const sessionBeforeTimeout = statusResponse.body.data.sessions[0];
+  await otaService.reloadOtaState();
+  statusResponse = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomD._id}`, null, adminToken
+  );
+  const sessionAfterReload = statusResponse.body.data.sessions[0];
+  clearPublished();
+  await inject(
+    boardTopic(roomD.esp_id, 'ota/req'),
+    makeChunkFrame({ slot: 1, hwRev: 1, offset: 0, maxLen: 1024 })
+  );
+  const chunkAfterReload = publishedFor(boardTopic(roomD.esp_id, 'ota/res/chunk'))[0];
+  record('active transfer session survives a runtime state reload and serves chunks',
+    Boolean(sessionBeforeTimeout)
+      && sessionAfterReload
+      && sessionAfterReload.id === sessionBeforeTimeout.id
+      && chunkAfterReload
+      && protocol.parseChunkPayload(chunkAfterReload.payload).data
+        .equals(releaseB.image.subarray(0, 1024)));
+
+  process.env.OTA_SESSION_IDLE_TIMEOUT_MS = '80';
   await sleep(130);
   clearPublished();
   await inject(
@@ -1284,7 +1366,7 @@ async function main() {
       && sessionBeforeTimeout
       && sessionAfterTimeout.id !== sessionBeforeTimeout.id);
   delete process.env.OTA_SESSION_IDLE_TIMEOUT_MS;
-  otaService.resetOtaState();
+  await otaService.resetOtaState();
 
   // ── 9. Corrupted binary refusal and delete fallback ──────────────────────
   const storedReleaseA = await OtaRelease.findOne({ hw_rev: 1, slot: 0, version_packed: releaseA.versionPacked }).lean();
@@ -1426,7 +1508,7 @@ async function main() {
     );
     record('allow-downgrade release delete succeeds', response.statusCode === 200);
   }
-  otaService.resetOtaState();
+  await otaService.resetOtaState();
 
   // ── 9b. AdminJS OTA page handler ─────────────────────────────────────────
   const adminSession = { _id: String(admin._id), email: admin.email, role: 'admin' };
@@ -1526,7 +1608,8 @@ async function main() {
     pageResult.statusCode === 200
       && Array.isArray(pageTriggerResults)
       && pageTriggerResults.length === 2
-      && pageTriggerResults.every((entry) => entry.status === 'pending'));
+      && pageTriggerResults.every((entry) => entry.status === 'pending'),
+    `status=${pageResult.statusCode} body=${JSON.stringify(pageResult.body).slice(0, 240)}`);
 
   pageResult = await callOtaPage({
     method: 'GET',
@@ -1538,7 +1621,7 @@ async function main() {
       && pageResult.body.data.pendingTriggers.length === 1
       && pageResult.body.data.pendingTriggers[0].roomId === String(roomD._id)
       && pageResult.body.data.pendingTriggers[0].requestedBy === String(admin._id));
-  otaService.resetOtaState();
+  await otaService.resetOtaState();
 
   pageResult = await callOtaPage({ method: 'POST', fields: { action: 'list' } }, adminSession);
   record('AdminJS OTA page rejects the wrong method for list',
@@ -1618,7 +1701,7 @@ main()
   .then(async () => {
     try { await stopServer(); } catch { /* ignore */ }
     context.client = null;
-    otaService.resetOtaState();
+    await otaService.resetOtaState();
     try { fs.rmSync(OTA_DIR, { recursive: true, force: true }); } catch { /* ignore */ }
     console.log(results.join('\n'));
     console.log(`\n${passed} passed, ${failed} failed`);
@@ -1629,7 +1712,7 @@ main()
     console.log(results.join('\n'));
     try { await stopServer(); } catch { /* ignore */ }
     context.client = null;
-    otaService.resetOtaState();
+    await otaService.resetOtaState();
     try { fs.rmSync(OTA_DIR, { recursive: true, force: true }); } catch { /* ignore */ }
     console.log(`\n${passed} passed, ${failed} failed`);
     process.exit(1);

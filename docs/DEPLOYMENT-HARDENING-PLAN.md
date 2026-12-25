@@ -20,8 +20,10 @@ Live facts that shaped the plan:
   and manually provisioned; a fresh host cannot rebuild the stack.
 - Certificate renewal is automated via `certbot.timer` + repository-managed
   hooks installed by `scripts/install-certbot-hooks.sh` (pre `stop-nginx`,
-  deploy `copy-certs`/MQTT cert sync, post `start-nginx`). The obsolete
-  `deploy/copy-to-nginx.sh` hook is removed.
+  deploy `copy-certs`/MQTT cert sync, post `start-nginx`). The deploy hook
+  installs each cert/key atomically with the destination mode from the start
+  (`0644` fullchain, `0600` privkey) and reloads nginx after testing the
+  configuration. The obsolete `deploy/copy-to-nginx.sh` hook is removed.
 - Host: 3.8 GiB RAM, 1 vCPU, ~1.1 GiB swap in use; no memory limits on either stack.
 
 ## Decisions
@@ -53,8 +55,11 @@ Live facts that shaped the plan:
 - OTA delivery hardening: mandatory manifest signature verification
   (`OTA_MANIFEST_PUBLIC_KEY`, fail-closed when absent), disk-backed chunk reads
   with mid-transfer file-identity checks, awaited broker PUBACK confirmation for
-  QoS 1 publishes, running-version/downgrade policy enforcement, and session
-  retention across non-completion `diag` messages.
+  QoS 1 publishes, per-room `mqtt_unavailable` isolation on trigger publish
+  failures, running-version/downgrade policy enforcement, session retention
+  across non-completion `diag` messages, pending-trigger TTL expiry, and
+  MongoDB-backed persistence of sessions/pending/recent trigger/observation
+  state across deploys and restarts.
 
 ### P2 — reproducibility + hygiene
 - `scripts/provision-secrets.sh` (idempotent): create `mongodb/keyfile`
@@ -86,9 +91,12 @@ Live facts that shaped the plan:
   fails closed with `503` and malformed key fails with `500`. `provision-secrets.sh`
   validates a configured key on deploy and warns when absent.
 - OTA delivery reads image chunks from disk per request (no per-room full image
-  buffer), waits for MQTT QoS 1 broker confirmation, enforces running-version /
-  downgrade policy, and only clears a transfer session on matching completion
-  `diag` or idle timeout.
+  buffer), waits for MQTT QoS 1 broker confirmation, records per-room
+  `mqtt_unavailable` failures without aborting a trigger batch, enforces
+  running-version / downgrade policy, expires pending triggers after
+  `OTA_PENDING_TRIGGER_TTL_MS`, persists active sessions and pending trigger
+  state across restarts/deploys, and only clears a transfer session on matching
+  completion `diag` or idle timeout.
 - `docker stats` within caps over 24h; `certbot renew --dry-run` passes.
 - Certbot hooks installed from `scripts/certbot-hooks/`; obsolete
   `/etc/letsencrypt/renewal-hooks/deploy/copy-to-nginx.sh` absent; renewal
