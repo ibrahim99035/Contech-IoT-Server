@@ -98,6 +98,21 @@ log "synced MQTT user $MQTT_USERNAME in $PASSFILE"
 
 # ── 3. TLS certificates (verify + fan out to the broker) ────────────────────
 if [ -s nginx/ssl/contech-iot.com.fullchain.pem ] && [ -s nginx/ssl/contech-iot.com.privkey.pem ]; then
+  # Re-assert restrictive modes on every private key (including legacy
+  # privkey.pem) so an old hook or manual copy cannot leave one world-readable.
+  PRIVATE_KEYS_FIXED=0
+  for pem in nginx/ssl/*.pem; do
+    [ -f "$pem" ] || continue
+    if grep -q -- 'PRIVATE KEY-----' "$pem"; then
+      if [ "$(stat -c '%a' "$pem" 2>/dev/null || true)" != "600" ]; then
+        chmod 600 "$pem"
+        PRIVATE_KEYS_FIXED=$((PRIVATE_KEYS_FIXED + 1))
+      fi
+    fi
+  done
+  if [ "$PRIVATE_KEYS_FIXED" -gt 0 ]; then
+    log "restricted permissions on $PRIVATE_KEYS_FIXED nginx private key file(s)"
+  fi
   log "nginx TLS certs present"
   bash scripts/sync-mqtt-certs.sh
 else

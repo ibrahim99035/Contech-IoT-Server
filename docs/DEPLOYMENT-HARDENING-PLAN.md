@@ -23,7 +23,9 @@ Live facts that shaped the plan:
   deploy `copy-certs`/MQTT cert sync, post `start-nginx`). The deploy hook
   installs each cert/key atomically with the destination mode from the start
   (`0644` fullchain, `0600` privkey) and reloads nginx after testing the
-  configuration. The obsolete `deploy/copy-to-nginx.sh` hook is removed.
+  configuration; `provision-secrets.sh` also re-asserts `0600` on every
+  existing nginx private key on deploy. The obsolete `deploy/copy-to-nginx.sh`
+  hook is removed.
 - Host: 3.8 GiB RAM, 1 vCPU, ~1.1 GiB swap in use; no memory limits on either stack.
 
 ## Decisions
