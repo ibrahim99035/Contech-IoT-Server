@@ -114,6 +114,14 @@ jobs:
           sudo systemctl stop mosquitto || true
           sudo systemctl disable mosquitto || true
           sudo pkill -x mosquitto || true
+          # GitHub's Ubuntu image ships an AppArmor profile for mosquitto that
+          # denies reading config/certs under /tmp. Unload and disable it so the
+          # ephemeral test broker can run from its temp directory.
+          if [ -f /etc/apparmor.d/usr.sbin.mosquitto ]; then
+            sudo mkdir -p /etc/apparmor.d/disable
+            sudo ln -sf /etc/apparmor.d/usr.sbin.mosquitto /etc/apparmor.d/disable/usr.sbin.mosquitto
+            sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.mosquitto || true
+          fi
           cat > /tmp/ci-mosquitto.conf <<'EOF'
           listener 1889 127.0.0.1
           allow_anonymous true
@@ -143,6 +151,7 @@ jobs:
             run('ps', 'ps aux | grep mosquitto | grep -v grep || true');
             run('mosquitto try', 'timeout 3 /usr/sbin/mosquitto -c /tmp/ci-mosquitto.conf -v 2>&1 || true');
             run('journal', 'sudo journalctl -u mosquitto -n 30 --no-pager 2>&1 || true');
+            run('apparmor', 'sudo aa-status 2>&1 | grep -i mosquitto || true');
             await github.rest.repos.createCommitComment({
               owner: context.repo.owner, repo: context.repo.repo, commit_sha: context.sha,
               body: 'CI integration broker diagnostics\n```\n' + out.slice(-50000) + '\n```'
@@ -237,6 +246,18 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y mosquitto openssl
+          # The package postinst starts a system service and GitHub's image
+          # confines mosquitto with an AppArmor profile that denies reading
+          # test configs/certs under /tmp. Stop the service and unload/disable
+          # the profile before running the ephemeral broker suite.
+          sudo systemctl stop mosquitto || true
+          sudo systemctl disable mosquitto || true
+          sudo pkill -x mosquitto || true
+          if [ -f /etc/apparmor.d/usr.sbin.mosquitto ]; then
+            sudo mkdir -p /etc/apparmor.d/disable
+            sudo ln -sf /etc/apparmor.d/usr.sbin.mosquitto /etc/apparmor.d/disable/usr.sbin.mosquitto
+            sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.mosquitto || true
+          fi
           test -x "$MOSQUITTO_BIN"
           test -f "$MOSQUITTO_DYN_SEC_PLUGIN"
           openssl version

@@ -250,7 +250,12 @@ async function startBroker({
       childOutput = (childOutput + chunk.toString()).slice(-8192);
     });
   };
-  const brokerDiagnostics = () => `--- broker log ---\n${tail(logFile)}\n--- broker stdout/stderr ---\n${childOutput || '(none)'}`;
+  const brokerDiagnostics = () => {
+    const hint = /Unable to open config file/.test(childOutput)
+      ? '\nHint: an AppArmor profile (usr.sbin.mosquitto) may be denying the broker access to the temp config; unload it or set MOSQUITTO_USE_DOCKER=1.'
+      : '';
+    return `--- broker log ---\n${tail(logFile)}\n--- broker stdout/stderr ---\n${childOutput || '(none)'}${hint}`;
+  };
   const cleanup = () => {
     if (child) {
       try { child.kill('SIGKILL'); } catch (_) { /* ignore */ }
