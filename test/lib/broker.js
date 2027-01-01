@@ -242,6 +242,14 @@ async function startBroker({
   let tlsPort;
   let child = null;
   let containerName = null;
+  let childOutput = '';
+  const captureChild = (stream) => {
+    if (!stream) return;
+    stream.on('data', (chunk) => {
+      childOutput = (childOutput + chunk.toString()).slice(-8192);
+    });
+  };
+  const brokerDiagnostics = () => `--- broker log ---\n${tail(logFile)}\n--- broker stdout/stderr ---\n${childOutput || '(none)'}`;
   const cleanup = () => {
     if (child) {
       try { child.kill('SIGKILL'); } catch (_) { /* ignore */ }
@@ -308,22 +316,22 @@ async function startBroker({
       ]];
       const [cmd, args] = spawnArgs;
       child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-      child.stdout.on('data', () => {});
-      child.stderr.on('data', () => {});
+      captureChild(child.stdout);
+      captureChild(child.stderr);
     }
 
     if (resolved.mode === 'native') {
       const [cmd, args] = spawnArgs;
       child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-      child.stdout.on('data', () => {});
-      child.stderr.on('data', () => {});
+      captureChild(child.stdout);
+      captureChild(child.stderr);
     }
 
     try {
       await waitForPort(tlsPort, 15000);
       await waitForPort(plainPort, 15000);
     } catch (error) {
-      throw new Error(`${error.message}\n${tail(logFile)}`);
+      throw new Error(`${error.message}\n${brokerDiagnostics()}`);
     }
 
     const plainUrl = `mqtt://127.0.0.1:${plainPort}`;
@@ -351,7 +359,7 @@ async function startBroker({
         reject(new Error(`admin could not authenticate: ${error.message}`));
       });
     }).catch((error) => {
-      throw new Error(`${error.message}\n${tail(logFile)}`);
+      throw new Error(`${error.message}\n${brokerDiagnostics()}`);
     });
 
     return {

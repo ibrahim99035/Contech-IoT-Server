@@ -65,7 +65,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       MONGODB_URI: mongodb://127.0.0.1:27017/contech_test_db
-      MQTT_BROKER_URL: mqtt://127.0.0.1:1883
+      MQTT_BROKER_URL: mqtt://127.0.0.1:1889
       JWT_SECRET: dummy-ci-only-jwt-secret
       PORT: '5001'
       NODE_ENV: test
@@ -107,18 +107,22 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y mosquitto
-          sudo pkill mosquitto || true
+          # The package postinst starts a system service (and can restart it).
+          # Stop it before starting our anonymous test listener on another port.
+          sudo systemctl stop mosquitto || true
+          sudo systemctl disable mosquitto || true
+          sudo pkill -x mosquitto || true
           cat > /tmp/ci-mosquitto.conf <<'EOF'
-          listener 1883 127.0.0.1
+          listener 1889 127.0.0.1
           allow_anonymous true
           persistence false
           EOF
           /usr/sbin/mosquitto -c /tmp/ci-mosquitto.conf -d
           for i in $(seq 1 20); do
-            (echo > /dev/tcp/127.0.0.1/1883) 2>/dev/null && exit 0
+            (echo > /dev/tcp/127.0.0.1/1889) 2>/dev/null && exit 0
             sleep 1
           done
-          echo "Mosquitto did not start on 1883" >&2
+          echo "Mosquitto did not start on 1889" >&2
           exit 1
 
       - name: Setup Node
@@ -244,7 +248,16 @@ jobs:
         run: npm ci --legacy-peer-deps
 
       - name: Run MQTT provisioning suite against real broker
-        run: npm run test:mqtt-provisioning
+        shell: bash
+        run: npm run test:mqtt-provisioning 2>&1 | tee mqtt-provisioning.log
+
+      - name: Upload MQTT provisioning log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mqtt-provisioning-log
+          path: mqtt-provisioning.log
+          if-no-files-found: warn
 
   # The production smoke test mutates the existing production E2E test
   # fixtures and needs SSH tunnels plus credentials. It is manual-dispatch only

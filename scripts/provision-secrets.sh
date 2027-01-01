@@ -10,6 +10,7 @@
 #   - mongodb/keyfile        (replica-set keyFile, mode 400, uid:gid 999)
 #   - mosquitto/config/passwd (MQTT credentials from MQTT_USERNAME/MQTT_PASSWORD)
 #   - dynsec admin credentials in .env (generated if missing/placeholder)
+#   - per-board provisioning flags and API broker identity in .env
 #   - mosquitto/certs/*       (TLS cert for the broker, from nginx/ssl)
 #   - local-key keyring       (validated; encrypted backup kept outside the repo,
 #                              passphrase in a separate private directory)
@@ -130,6 +131,43 @@ case "$ENV_DYN_USER" in ""|"<dynsec-admin-username>") set_env MQTT_DYN_SEC_ADMIN
 ENV_DYN_PASS="$(get_env MQTT_DYN_SEC_ADMIN_PASSWORD)"
 case "$ENV_DYN_PASS" in ""|"<dynsec-admin-password>") set_env MQTT_DYN_SEC_ADMIN_PASSWORD "$DYN_PASS" ;; esac
 log "dynamic security admin $DYN_USER configured; state initializes on first broker boot"
+
+# Mandatory per-board MQTT provisioning flags. Flags off refuse boards; there
+# is no shared-account fallback. Keep both true in the deployed environment.
+for flag in MQTT_PER_BOARD_CREDENTIALS_ENABLED MQTT_DYN_SEC_ENABLED; do
+  if [ "$(get_env "$flag")" != "true" ]; then
+    set_env "$flag" true
+  fi
+done
+
+# The API connects with its own least-privilege broker identity. Generate the
+# credential on first deploy (or replace a placeholder/shared username) so the
+# application never falls back to the shared board account.
+ENV_API_USER="$(get_env MQTT_API_USERNAME)"
+ENV_API_PASS="$(get_env MQTT_API_PASSWORD)"
+SHARED_USER="${MQTT_SHARED_USERNAME:-$(get_env MQTT_SHARED_USERNAME)}"
+SHARED_USER="${SHARED_USER:-$MQTT_USERNAME}"
+SHARED_USER="${SHARED_USER:-contech}"
+API_USER="${MQTT_API_USERNAME:-$ENV_API_USER}"
+case "$API_USER" in
+  ""|"<api-mqtt-username>"|"$MQTT_USERNAME"|"$SHARED_USER"|"contech")
+    API_USER="contech-api"
+    ;;
+esac
+API_PASS="${MQTT_API_PASSWORD:-$ENV_API_PASS}"
+if [ "$API_USER" != "$ENV_API_USER" ] && [ "$API_USER" = "contech-api" ] && [ -z "${MQTT_API_PASSWORD:-}" ]; then
+  ENV_API_PASS=""
+  API_PASS=""
+fi
+case "$API_PASS" in
+  ""|"<api-mqtt-password>")
+    API_PASS="$(openssl rand -hex 24)"
+    log "generated MQTT_API_PASSWORD for the API broker identity"
+    ;;
+esac
+if [ "$(get_env MQTT_API_USERNAME)" != "$API_USER" ]; then set_env MQTT_API_USERNAME "$API_USER"; fi
+if [ "$(get_env MQTT_API_PASSWORD)" != "$API_PASS" ]; then set_env MQTT_API_PASSWORD "$API_PASS"; fi
+log "API MQTT identity $API_USER configured; dynsec client/role initialized on API boot"
 
 # ── 3. TLS certificates (verify + fan out to the broker) ────────────────────
 if [ -s nginx/ssl/contech-iot.com.fullchain.pem ] && [ -s nginx/ssl/contech-iot.com.privkey.pem ]; then
