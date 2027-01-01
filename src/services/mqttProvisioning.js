@@ -796,6 +796,16 @@ async function ensureSharedAccount() {
     }
   }
 
+  const existingClient = !isNotFoundResponse(clientResponse) && clientResponse
+    && clientResponse.data && clientResponse.data.client
+    ? clientResponse.data.client
+    : null;
+  // A disabled shared client is the retired state. Leave it and its role
+  // untouched; enabling it again is a deliberate operator action.
+  if (existingClient && existingClient.disabled === true) {
+    return;
+  }
+
   const commands = [];
   const desiredAcls = sharedAccountAcls();
 
@@ -817,18 +827,14 @@ async function ensureSharedAccount() {
     }
   }
 
-  if (isNotFoundResponse(clientResponse)) {
+  if (!existingClient) {
     commands.push({ command: 'createClient', username, password });
     commands.push({ command: 'addClientRole', username, rolename: SHARED_ROLE, priority: 0 });
   } else {
     // Re-sync the password so a changed .env value cannot leave the broker
-    // with a stale shared-account hash. Never auto-enable a disabled shared
-    // client: re-enabling it is a deliberate operator action.
+    // with a stale shared-account hash.
     commands.push({ command: 'setClientPassword', username, password });
-    const roles = clientResponse && clientResponse.data && clientResponse.data.client
-      && Array.isArray(clientResponse.data.client.roles)
-      ? clientResponse.data.client.roles
-      : [];
+    const roles = Array.isArray(existingClient.roles) ? existingClient.roles : [];
     if (!roles.some((role) => role.rolename === SHARED_ROLE)) {
       commands.push({ command: 'addClientRole', username, rolename: SHARED_ROLE, priority: 0 });
     }

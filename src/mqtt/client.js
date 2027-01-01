@@ -258,18 +258,21 @@ async function connectBroker(onMessage) {
 
   if (mqttProvisioning.isDynSecEnabled()) {
     try {
+      // Legacy boards still authenticate with the shared account until they
+      // are migrated, and the dynsec plugin default-denies clients it does not
+      // know even when password_file authentication succeeds. Ensure the
+      // shared client/role exist for that transition without ever re-enabling
+      // a disabled (retired) shared client. It is never returned as board
+      // credentials by the application.
+      await mqttProvisioning.ensureSharedAccount();
       if (usingSharedIdentity) {
-        // Transition bootstrap only: give the shared account its dynsec role
-        // so the legacy API identity can connect until cutover. It is never
-        // returned as board credentials.
-        await mqttProvisioning.ensureSharedAccount();
         logger.info('Shared MQTT dynsec account is ready (transition identity)');
       } else if (apiUser && apiPass) {
         await mqttProvisioning.ensureApiIdentity({ username: apiUser, password: apiPass });
         logger.info('API MQTT dynsec identity is ready', { username: apiUser });
       }
     } catch (error) {
-      logger.error('Could not bootstrap the API MQTT dynsec identity', { error: error.message });
+      logger.error('Could not bootstrap MQTT dynsec identities', { error: error.message });
     }
   }
 

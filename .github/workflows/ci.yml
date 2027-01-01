@@ -63,6 +63,8 @@ jobs:
   integration-tests:
     name: Integration Tests
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
       MONGODB_URI: mongodb://127.0.0.1:27017/contech_test_db
       MQTT_BROKER_URL: mqtt://127.0.0.1:1889
@@ -124,6 +126,27 @@ jobs:
           done
           echo "Mosquitto did not start on 1889" >&2
           exit 1
+
+      - name: Post broker start failure diagnostics
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const { execSync } = require('child_process');
+            let out = '';
+            const run = (label, cmd) => {
+              try { out += `--- ${label} ---\n${execSync(cmd, {encoding:'utf8', stdio:['ignore','pipe','pipe']})}`; }
+              catch (e) { out += `--- ${label} (error) ---\n${e.stdout || ''}${e.stderr || ''}\n`; }
+            };
+            run('config', 'cat /tmp/ci-mosquitto.conf || true');
+            run('ps', 'ps aux | grep mosquitto | grep -v grep || true');
+            run('mosquitto try', 'timeout 3 /usr/sbin/mosquitto -c /tmp/ci-mosquitto.conf -v 2>&1 || true');
+            run('journal', 'sudo journalctl -u mosquitto -n 30 --no-pager 2>&1 || true');
+            await github.rest.repos.createCommitComment({
+              owner: context.repo.owner, repo: context.repo.repo, commit_sha: context.sha,
+              body: 'CI integration broker diagnostics\n```\n' + out.slice(-50000) + '\n```'
+            });
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -197,6 +220,8 @@ jobs:
   mqtt-provisioning:
     name: MQTT provisioning (real broker)
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
       MONGODB_URI: mongodb://127.0.0.1:27017/contech_mqtt_provisioning_test_db
       JWT_SECRET: dummy-ci-only-jwt-secret
@@ -258,6 +283,19 @@ jobs:
           name: mqtt-provisioning-log
           path: mqtt-provisioning.log
           if-no-files-found: warn
+
+      - name: Post MQTT provisioning failure log
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            let out = '';
+            try { out = fs.readFileSync('mqtt-provisioning.log', 'utf8'); } catch (e) { out = '(no log file: ' + e.message + ')'; }
+            await github.rest.repos.createCommitComment({
+              owner: context.repo.owner, repo: context.repo.repo, commit_sha: context.sha,
+              body: 'CI MQTT provisioning diagnostics\n```\n' + out.slice(-50000) + '\n```'
+            });
 
   # The production smoke test mutates the existing production E2E test
   # fixtures and needs SSH tunnels plus credentials. It is manual-dispatch only
