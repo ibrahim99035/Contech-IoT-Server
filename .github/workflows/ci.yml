@@ -114,20 +114,18 @@ jobs:
           sudo systemctl stop mosquitto || true
           sudo systemctl disable mosquitto || true
           sudo pkill -x mosquitto || true
-          # GitHub's Ubuntu image ships an AppArmor profile for mosquitto that
-          # denies reading config/certs under /tmp. Unload and disable it so the
-          # ephemeral test broker can run from its temp directory.
-          if [ -f /etc/apparmor.d/usr.sbin.mosquitto ]; then
-            sudo mkdir -p /etc/apparmor.d/disable
-            sudo ln -sf /etc/apparmor.d/usr.sbin.mosquitto /etc/apparmor.d/disable/usr.sbin.mosquitto
-            sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.mosquitto || true
-          fi
+          # GitHub's Ubuntu image confines /usr/sbin/mosquitto with an
+          # AppArmor profile that denies reading config/certs under /tmp.
+          # AppArmor attaches profiles by executable path, so run a copied
+          # binary from a different path for the ephemeral test broker.
+          sudo cp /usr/sbin/mosquitto /usr/local/bin/mosquitto-ci
+          sudo chmod 0755 /usr/local/bin/mosquitto-ci
           cat > /tmp/ci-mosquitto.conf <<'EOF'
           listener 1889 127.0.0.1
           allow_anonymous true
           persistence false
           EOF
-          /usr/sbin/mosquitto -c /tmp/ci-mosquitto.conf -d
+          /usr/local/bin/mosquitto-ci -c /tmp/ci-mosquitto.conf -d
           for i in $(seq 1 20); do
             (echo > /dev/tcp/127.0.0.1/1889) 2>/dev/null && exit 0
             sleep 1
@@ -149,7 +147,7 @@ jobs:
             };
             run('config', 'cat /tmp/ci-mosquitto.conf || true');
             run('ps', 'ps aux | grep mosquitto | grep -v grep || true');
-            run('mosquitto try', 'timeout 3 /usr/sbin/mosquitto -c /tmp/ci-mosquitto.conf -v 2>&1 || true');
+            run('mosquitto try', 'timeout 3 /usr/local/bin/mosquitto-ci -c /tmp/ci-mosquitto.conf -v 2>&1 || true');
             run('journal', 'sudo journalctl -u mosquitto -n 30 --no-pager 2>&1 || true');
             run('apparmor', 'sudo aa-status 2>&1 | grep -i mosquitto || true');
             await github.rest.repos.createCommitComment({
@@ -236,7 +234,7 @@ jobs:
       JWT_SECRET: dummy-ci-only-jwt-secret
       PORT: '5102'
       NODE_ENV: test
-      MOSQUITTO_BIN: /usr/sbin/mosquitto
+      MOSQUITTO_BIN: /usr/local/bin/mosquitto-ci
       MOSQUITTO_DYN_SEC_PLUGIN: /usr/lib/x86_64-linux-gnu/mosquitto_dynamic_security.so
     steps:
       - name: Checkout
@@ -246,18 +244,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y mosquitto openssl
-          # The package postinst starts a system service and GitHub's image
-          # confines mosquitto with an AppArmor profile that denies reading
-          # test configs/certs under /tmp. Stop the service and unload/disable
-          # the profile before running the ephemeral broker suite.
+          # The package postinst starts a system service, and GitHub's image
+          # confines /usr/sbin/mosquitto with an AppArmor profile that denies
+          # reading test configs/certs under /tmp. Stop the service and run a
+          # copied binary: AppArmor attaches profiles by executable path.
           sudo systemctl stop mosquitto || true
           sudo systemctl disable mosquitto || true
           sudo pkill -x mosquitto || true
-          if [ -f /etc/apparmor.d/usr.sbin.mosquitto ]; then
-            sudo mkdir -p /etc/apparmor.d/disable
-            sudo ln -sf /etc/apparmor.d/usr.sbin.mosquitto /etc/apparmor.d/disable/usr.sbin.mosquitto
-            sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.mosquitto || true
-          fi
+          sudo cp /usr/sbin/mosquitto "$MOSQUITTO_BIN"
+          sudo chmod 0755 "$MOSQUITTO_BIN"
           test -x "$MOSQUITTO_BIN"
           test -f "$MOSQUITTO_DYN_SEC_PLUGIN"
           openssl version

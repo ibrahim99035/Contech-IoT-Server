@@ -252,7 +252,7 @@ async function startBroker({
   };
   const brokerDiagnostics = () => {
     const hint = /Unable to open config file/.test(childOutput)
-      ? '\nHint: an AppArmor profile (usr.sbin.mosquitto) may be denying the broker access to the temp config; unload it or set MOSQUITTO_USE_DOCKER=1.'
+      ? '\nHint: an AppArmor profile for the mosquitto executable may be denying access to the temp config; unload it or point MOSQUITTO_BIN at an unconfined copy of the binary.'
       : '';
     return `--- broker log ---\n${tail(logFile)}\n--- broker stdout/stderr ---\n${childOutput || '(none)'}${hint}`;
   };
