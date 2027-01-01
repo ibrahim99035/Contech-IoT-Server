@@ -19,6 +19,7 @@ const mongoose = require('mongoose');
 
 const { startServer, getRouteHits } = require('./lib/bootstrap');
 const { request } = require('./lib/httpClient');
+const { installProvisioningStub } = require('./lib/provisioningStub');
 const User = require('../src/models/User');
 const Apartment = require('../src/models/Apartment');
 const Room = require('../src/models/Room');
@@ -54,6 +55,7 @@ async function main() {
   process.env.NODE_ENV = 'test';
   process.env.SCHEDULER_ENABLED = 'false';
   process.env.MQTT_BROKER_URL = process.env.MQTT_BROKER_URL || 'mqtt://127.0.0.1:1895';
+  installProvisioningStub();
 
   await startServer({ httpPort: PORT, mongoUri: process.env.MONGODB_URI });
   await seedSubscriptionLimits();

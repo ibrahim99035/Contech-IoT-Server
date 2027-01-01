@@ -30,11 +30,42 @@ jobs:
       - name: Run ESLint
         run: npm run lint
 
+  # O3: audit the production dependency tree and keep the machine-readable
+  # report as an artifact even when a high/critical advisory fails the job.
+  dependency-audit:
+    name: Production dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Audit production dependencies (high+ fails)
+        shell: bash
+        run: npm audit --omit=dev --audit-level=high --json | tee npm-audit.json
+
+      - name: Upload npm audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-audit-production
+          path: npm-audit.json
+          if-no-files-found: error
+
   integration-tests:
     name: Integration Tests
     runs-on: ubuntu-latest
     env:
       MONGODB_URI: mongodb://127.0.0.1:27017/contech_test_db
+      MQTT_BROKER_URL: mqtt://127.0.0.1:1883
       JWT_SECRET: dummy-ci-only-jwt-secret
       PORT: '5001'
       NODE_ENV: test
@@ -70,6 +101,26 @@ jobs:
           docker logs mongo-rs
           exit 1
 
+      # The socket, presence and timer suites talk to an anonymous local broker
+      # (the provisioning suite below starts its own TLS + dynsec broker).
+      - name: Start plain local Mosquitto for integration suites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mosquitto
+          sudo pkill mosquitto || true
+          cat > /tmp/ci-mosquitto.conf <<'EOF'
+          listener 1883 127.0.0.1
+          allow_anonymous true
+          persistence false
+          EOF
+          /usr/sbin/mosquitto -c /tmp/ci-mosquitto.conf -d
+          for i in $(seq 1 20); do
+            (echo > /dev/tcp/127.0.0.1/1883) 2>/dev/null && exit 0
+            sleep 1
+          done
+          echo "Mosquitto did not start on 1883" >&2
+          exit 1
+
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
@@ -81,6 +132,11 @@ jobs:
 
       - name: Run integration test suite
         run: npm test
+
+      - name: Run REST gap integration suite
+        env:
+          MONGODB_URI: mongodb://127.0.0.1:27017/contech_rest_gaps_test_db
+        run: npm run test:rest-gaps
 
       - name: Run organization integration suite
         env:
@@ -111,6 +167,142 @@ jobs:
         env:
           MONGODB_URI: mongodb://127.0.0.1:27017/contech_ota_test_db
         run: npm run test:ota
+
+      - name: Run socket integration suite
+        env:
+          MONGODB_URI: mongodb://127.0.0.1:27017/contech_socket_test_db
+        run: npm run test:sockets
+
+      - name: Run MQTT socket integration suite
+        env:
+          MONGODB_URI: mongodb://127.0.0.1:27017/contech_socket_mqtt_test_db
+        run: npm run test:sockets-mqtt
+
+      - name: Run presence integration suite
+        env:
+          MONGODB_URI: mongodb://127.0.0.1:27017/contech_presence_test_db
+        run: npm run test:presence
+
+      - name: Run timer status integration suite
+        env:
+          MONGODB_URI: mongodb://127.0.0.1:27017/contech_timer_status_test_db
+        run: npm run test:timer
+
+  # M4: real Mosquitto with dynamic security and TLS. The suite fails (never
+  # skips) if the broker binary, plugin or openssl is missing.
+  mqtt-provisioning:
+    name: MQTT provisioning (real broker)
+    runs-on: ubuntu-latest
+    env:
+      MONGODB_URI: mongodb://127.0.0.1:27017/contech_mqtt_provisioning_test_db
+      JWT_SECRET: dummy-ci-only-jwt-secret
+      PORT: '5102'
+      NODE_ENV: test
+      MOSQUITTO_BIN: /usr/sbin/mosquitto
+      MOSQUITTO_DYN_SEC_PLUGIN: /usr/lib/x86_64-linux-gnu/mosquitto_dynamic_security.so
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install real broker dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mosquitto openssl
+          test -x "$MOSQUITTO_BIN"
+          test -f "$MOSQUITTO_DYN_SEC_PLUGIN"
+          openssl version
+
+      - name: Start MongoDB as a single-node replica set
+        run: |
+          docker run -d --name mongo-rs -p 27017:27017 mongo:7.0 --replSet rs0 --bind_ip_all
+
+          for i in $(seq 1 30); do
+            docker exec mongo-rs mongosh --quiet --eval "db.adminCommand('ping').ok" >/dev/null 2>&1 && break
+            sleep 2
+          done
+
+          docker exec mongo-rs mongosh --quiet --eval \
+            "rs.initiate({_id:'rs0',members:[{_id:0,host:'127.0.0.1:27017'}]})"
+
+          for i in $(seq 1 30); do
+            ready=$(docker exec mongo-rs mongosh --quiet --eval "db.runCommand({hello:1}).isWritablePrimary" 2>/dev/null)
+            [ "$ready" = "true" ] && exit 0
+            sleep 2
+          done
+
+          echo "MongoDB did not become writable primary in time" >&2
+          docker logs mongo-rs
+          exit 1
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Run MQTT provisioning suite against real broker
+        run: npm run test:mqtt-provisioning
+
+  # The production smoke test mutates the existing production E2E test
+  # fixtures and needs SSH tunnels plus credentials. It is manual-dispatch only
+  # and fails loudly when the required secrets are not configured.
+  # Secrets: VPS_SSH_KEY, VPS_HOST, VPS_USER, PROD_E2E_TOKEN,
+  # PROD_MQTT_USER, PROD_MQTT_PASS.
+  production-smoke:
+    name: Production socket + MQTT smoke
+    runs-on: ubuntu-latest
+    environment: production-smoke
+    if: github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Open production SSH tunnels
+        run: |
+          mkdir -p ~/.ssh /tmp/opencode
+          printf '%s\n' "${{ secrets.VPS_SSH_KEY }}" | tr -d '\r' | sed '/^[[:space:]]*$/d' > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "${{ secrets.VPS_HOST }}" >> ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy_key -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
+            -f -N \
+            -L 15000:127.0.0.1:5000 \
+            -L 11884:127.0.0.1:1884 \
+            "${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}"
+          printf '%s\n' "${{ secrets.PROD_E2E_TOKEN }}" > /tmp/opencode/prod-token
+          printf '%s\n' "${{ secrets.PROD_MQTT_USER }}" > /tmp/opencode/prod-mqtt-user
+          printf '%s\n' "${{ secrets.PROD_MQTT_PASS }}" > /tmp/opencode/prod-mqtt-pass
+          chmod 600 /tmp/opencode/prod-token /tmp/opencode/prod-mqtt-user /tmp/opencode/prod-mqtt-pass
+          for port in 15000 11884; do
+            for i in $(seq 1 20); do
+              (echo > /dev/tcp/127.0.0.1/$port) 2>/dev/null && break
+              sleep 1
+            done
+            (echo > /dev/tcp/127.0.0.1/$port) 2>/dev/null || { echo "tunnel port $port not ready" >&2; exit 1; }
+          done
+
+      - name: Run production smoke test
+        run: npm run test:prod-smoke
+
+      - name: Upload production smoke report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: production-smoke-report
+          path: test-reports/sockets-mqtt-production.md
+          if-no-files-found: warn
+
   # This repository is public. Credentials committed here are readable by
   # anyone, so a leak must fail the build rather than reach main.
   secret-scan:

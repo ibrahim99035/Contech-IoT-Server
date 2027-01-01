@@ -43,7 +43,7 @@ function registerHandlers(io, socket) {
 
       // A device report is already applied locally; publish it for MQTT/ESP
       // subscribers without letting the server re-process its own echo.
-      mqttBroker.publishDeviceState(socket.device._id, newState, {
+      await mqttBroker.publishDeviceState(socket.device._id, newState, {
         updatedBy: 'device',
         suppressEcho: true
       });

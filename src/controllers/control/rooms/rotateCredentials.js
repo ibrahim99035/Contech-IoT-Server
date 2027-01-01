@@ -3,6 +3,7 @@
  *
  * Creator-only. Plaintext credentials are returned once; the database keeps
  * only the room-secret bcrypt hash and the MQTT username/version metadata.
+ * MQTT rotation is fail-closed: there is no shared-account fallback.
  */
 
 'use strict';
@@ -12,13 +13,7 @@ const Room = require('../../../models/Room');
 const logger = require('../../../config/logger');
 const accessService = require('../../../services/accessService');
 const { generateRoomSecret, isRoomSecretGenerationEnabled } = require('../../../utils/roomSecret');
-const {
-  isMqttProvisioningEnabled,
-  generateMqttPassword,
-  mqttUsernameForRoom,
-  provisionBoard,
-  ensureBoardPassword
-} = require('../../../services/mqttProvisioning');
+const mqttProvisioning = require('../../../services/mqttProvisioning');
 
 function roomEspId(room) {
   return room.esp_id || `esp_${room._id}`;
@@ -34,21 +29,17 @@ async function rotateRoomSecret(room) {
 }
 
 async function rotateMqttCredentials(room) {
-  const username = room.mqttUsername || mqttUsernameForRoom(room._id.toString());
-  const password = generateMqttPassword();
-  const provisioning = {
-    roomId: room._id.toString(),
-    espId: roomEspId(room),
+  const roomId = room._id.toString();
+  const espId = roomEspId(room);
+  const username = room.mqttUsername || mqttProvisioning.mqttUsernameForRoom(roomId);
+  const password = mqttProvisioning.generateMqttPassword();
+
+  const rotated = await mqttProvisioning.ensureBoardPassword({
+    roomId,
+    espId,
     username,
     password
-  };
-
-  if (!room.mqttUsername || room.mqttProvisioningStatus !== 'ready') {
-    // First rotation for an existing room, or repair after a failed create.
-    await provisionBoard(provisioning);
-  } else {
-    await ensureBoardPassword(provisioning);
-  }
+  });
 
   const now = new Date();
   let persisted = true;
@@ -58,13 +49,15 @@ async function rotateMqttCredentials(room) {
     room.mqttProvisioningStatus = 'ready';
     room.mqttProvisionedAt = now;
     room.mqttProvisioningError = undefined;
+    room.mqttAclFingerprint = (rotated && rotated.fingerprint)
+      || mqttProvisioning.boardAclFingerprint(roomId, espId);
     await room.save();
   } catch (error) {
     // The broker already accepted the new password. Returning it is safer
     // than leaving the board with credentials the app never received.
     persisted = false;
     logger.error('MQTT credentials rotated but the room record could not be updated', {
-      roomId: room._id.toString(),
+      roomId,
       error: error.message
     });
   }
@@ -101,7 +94,6 @@ exports.rotateCredentials = async (req, res) => {
     }
 
     const roomSecretEnabled = isRoomSecretGenerationEnabled();
-    const mqttEnabled = isMqttProvisioningEnabled();
 
     if (scope === 'room' && !roomSecretEnabled) {
       return res.status(503).json({
@@ -109,13 +101,14 @@ exports.rotateCredentials = async (req, res) => {
         message: 'Server-generated room secrets are not enabled.'
       });
     }
-    if (scope === 'mqtt' && !mqttEnabled) {
+    if ((scope === 'mqtt' || scope === 'all') && !mqttProvisioning.isMqttProvisioningEnabled()) {
       return res.status(503).json({
         success: false,
-        message: 'Per-board MQTT credentials are not enabled.'
+        message: 'MQTT provisioning refused for this board.',
+        code: 'PROVISIONING_REFUSED'
       });
     }
-    if (scope === 'all' && (!roomSecretEnabled || !mqttEnabled)) {
+    if (scope === 'all' && !roomSecretEnabled) {
       return res.status(503).json({
         success: false,
         message: 'Both room secrets and per-board MQTT credentials must be enabled for scope "all".'
@@ -125,12 +118,6 @@ exports.rotateCredentials = async (req, res) => {
     const boardConfig = {};
     const warnings = [];
     let rotatedAt = new Date();
-
-    if (scope === 'room' || scope === 'all') {
-      const roomSecret = await rotateRoomSecret(room);
-      boardConfig.pwd = roomSecret;
-      rotatedAt = room.roomSecretRotatedAt;
-    }
 
     if (scope === 'mqtt' || scope === 'all') {
       try {
@@ -146,28 +133,25 @@ exports.rotateCredentials = async (req, res) => {
           roomId: room._id.toString(),
           error: error.message
         });
-
-        // For scope "all" the room secret has already been rotated and is
-        // still safe to return. The board can fall back to the shared account
-        // while MQTT provisioning is repaired.
-        if (scope === 'all' && boardConfig.pwd) {
-          return res.status(200).json({
-            success: true,
-            data: {
-              roomId: room._id,
-              boardConfig,
-              rotatedAt,
-              warnings: ['Room secret rotated, but MQTT credentials could not be rotated. The board can use the shared account until retried.']
-            },
-            message: 'Room secret rotated; MQTT credential rotation failed.'
+        if (error && (error.code === 'PROVISIONING_REFUSED' || error.name === 'ProvisioningRefused')) {
+          return res.status(503).json({
+            success: false,
+            message: 'MQTT provisioning refused for this board.',
+            code: 'PROVISIONING_REFUSED'
           });
         }
-
         return res.status(502).json({
           success: false,
-          message: 'Could not rotate MQTT credentials. The previous credentials were left in place.'
+          message: 'Could not rotate MQTT credentials. The previous credentials were left in place.',
+          code: 'MQTT_PROVISIONING_FAILED'
         });
       }
+    }
+
+    if (scope === 'room' || scope === 'all') {
+      const roomSecret = await rotateRoomSecret(room);
+      boardConfig.pwd = roomSecret;
+      if (scope === 'room') rotatedAt = room.roomSecretRotatedAt;
     }
 
     const data = {

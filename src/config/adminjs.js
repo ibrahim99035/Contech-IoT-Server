@@ -7,8 +7,9 @@
 
 const path = require('path');
 const bcrypt = require('bcryptjs');
-const MongoStore = require('connect-mongo');
+const { MongoStore } = require('connect-mongo');
 const otaPageHandler = require('../admin/otaPageHandler');
+const { dashboardHandler } = require('../admin/dashboardHandler');
 
 // Load Mongoose Models
 const User = require('../models/User');
@@ -80,71 +81,7 @@ async function setupAdminJS() {
     componentLoader,
     dashboard: {
       component: ContechDashboard,
-      handler: async () => {
-        const [
-          users,
-          apartments,
-          rooms,
-          devices,
-          onlineDevices,
-          tasks,
-          subscriptions,
-          activeSubscriptions,
-          payments,
-          images,
-          recentUsers,
-          recentActivity
-        ] = await Promise.all([
-          User.countDocuments(),
-          Apartment.countDocuments(),
-          Room.countDocuments(),
-          Device.countDocuments(),
-          Device.countDocuments({ isOnline: true }),
-          Task.countDocuments(),
-          Subscription.countDocuments(),
-          Subscription.countDocuments({ status: 'active' }),
-          Payment.countDocuments(),
-          Image.countDocuments(),
-          User.find().sort({ _id: -1 }).limit(5).select('name email role active').lean(),
-          AdminActivityLog.find()
-            .sort({ timestamp: -1 })
-            .limit(5)
-            .populate('admin', 'name email')
-            .lean()
-        ]);
-
-        return {
-          generatedAt: new Date().toISOString(),
-          stats: {
-            users,
-            apartments,
-            rooms,
-            devices,
-            onlineDevices,
-            tasks,
-            subscriptions,
-            activeSubscriptions,
-            payments,
-            images
-          },
-          recentUsers,
-          recentActivity: recentActivity.map((entry) => ({
-            _id: String(entry._id),
-            action: entry.action,
-            details: entry.details || '',
-            timestamp: entry.timestamp,
-            admin: entry.admin
-              ? { name: entry.admin.name, email: entry.admin.email }
-              : null
-          })),
-          system: {
-            node: process.version,
-            uptimeSeconds: Math.floor(process.uptime()),
-            memoryMB: Math.round(process.memoryUsage().rss / 1024 / 1024),
-            mongo: ['disconnected', 'connected', 'connecting', 'disconnecting'][User.db.readyState] || 'unknown'
-          }
-        };
-      }
+      handler: dashboardHandler
     },
     locale: {
       language: 'en',

@@ -25,6 +25,7 @@ const setupSwagger = require('../../src/config/swagger');
 const authRoutes = require('../../src/routes/authRoutes');
 const apartmentRoutes = require('../../src/routes/apartmentRoutes');
 const roomRoutes = require('../../src/routes/roomRoutes');
+const roomCommandRoutes = require('../../src/routes/roomCommandRoutes');
 const deviceRoutes = require('../../src/routes/deviceRoutes');
 const taskRoutes = require('../../src/routes/taskRoutes');
 const imageRoutes = require('../../src/adminRoutes/imageRoutes');
@@ -128,6 +129,7 @@ async function startServer({ httpPort = process.env.PORT || 5090, mongoUri = pro
   app.use('/api/auth', authRoutes);
   app.use('/api/apartments-handler', apartmentRoutes);
   app.use('/api/rooms-handler', roomRoutes);
+  app.use('/api/rooms', roomCommandRoutes);
   app.use('/api/device-handler', deviceRoutes);
   app.use('/api/task-handler', taskRoutes);
   app.use('/api/images', imageRoutes);

@@ -29,6 +29,7 @@ process.env.ROOM_SECRET_GENERATION_ENABLED = 'true';
 
 const { startServer, stopServer } = require('./lib/bootstrap');
 const { request } = require('./lib/httpClient');
+const { installProvisioningStub } = require('./lib/provisioningStub');
 const User = require('../src/models/User');
 const Apartment = require('../src/models/Apartment');
 const Room = require('../src/models/Room');
@@ -60,6 +61,7 @@ async function check(name, method, path, body, token, expect) {
 }
 
 async function main() {
+  installProvisioningStub();
   await startServer({ httpPort: PORT, mongoUri: MONGO });
   await seedSubscriptionLimits();
 
@@ -126,8 +128,19 @@ async function main() {
     room ? `roomPassword=${room.roomPassword}` : 'no room');
   record('create response includes espId', Boolean(room) && room.espId === `esp_${room._id}`,
     room ? `espId=${room.espId}, roomId=${room._id}` : 'no room');
-
+  record('create response returns per-board MQTT credentials once',
+    Boolean(boardConfig)
+      && boardConfig.mqtt_user === `board_${room._id}`
+      && typeof boardConfig.mqtt_pass === 'string'
+      && boardConfig.mqtt_pass.length === 32,
+    boardConfig ? `mqtt_user=${boardConfig.mqtt_user}` : 'missing boardConfig');
   const stored = room ? await Room.findById(room._id) : null;
+  record('stored room records MQTT provisioning ready without plaintext password',
+    Boolean(stored)
+      && stored.mqttProvisioningStatus === 'ready'
+      && stored.mqttUsername === `board_${room._id}`
+      && stored.mqtt_pass === undefined,
+    stored ? `status=${stored.mqttProvisioningStatus}, username=${stored.mqttUsername}` : 'no room');
   const storedLegacyHash = stored && stored.roomPassword;
   const storedSecretHash = stored && stored.roomSecretHash;
   const matchesSecret = stored ? await stored.matchRoomPassword(roomSecret) : false;
@@ -206,12 +219,16 @@ async function main() {
   const legacyMatches = legacyStored ? await legacyStored.matchRoomPassword('LegacyPass123!') : false;
 
   const legacyBoardConfig = legacyData && legacyData.boardConfig;
-  record('legacy response has no rotated credentials',
+  // Per-board MQTT credentials are mandatory even when server-generated room
+  // secrets are disabled, so boardConfig still carries mqtt_user/mqtt_pass;
+  // what must not appear is the room-secret `pwd`.
+  record('legacy response omits room secret but still provisions MQTT credentials',
     Boolean(legacyData)
-      && (legacyBoardConfig === undefined
-        || (legacyBoardConfig.pwd === undefined
-          && legacyBoardConfig.mqtt_user === undefined
-          && legacyBoardConfig.mqtt_pass === undefined)),
+      && Boolean(legacyBoardConfig)
+      && legacyBoardConfig.pwd === undefined
+      && legacyBoardConfig.mqtt_user === `board_${legacyRoom._id}`
+      && typeof legacyBoardConfig.mqtt_pass === 'string'
+      && legacyBoardConfig.mqtt_pass.length === 32,
     legacyData ? `boardConfig=${JSON.stringify(legacyBoardConfig)}` : 'no data');
   record('legacy client password still works when disabled', legacyMatches === true, `match=${legacyMatches}`);
   record('legacy room has no server secret hash',

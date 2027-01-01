@@ -131,6 +131,33 @@ async function writeReleaseFiles({ storageKey, image, manifest, metadata }) {
   }
 }
 
+/**
+ * Atomically replace only the signed manifest and metadata of an existing
+ * release, leaving the verified firmware image and its file identity intact.
+ * @param {{storageKey: string, manifest: Buffer, metadata: object}} input
+ */
+async function replaceStoredManifest({ storageKey, manifest, metadata }) {
+  const { dir } = resolveReleaseDir(storageKey);
+  const manifestPath = path.join(dir, 'manifest.bin');
+  const metadataPath = path.join(dir, 'release.json');
+  const manifestTmp = path.join(dir, `.manifest-${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`);
+  const metadataTmp = path.join(dir, `.release-${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`);
+  try {
+    writeFileSynced(manifestTmp, manifest);
+    writeFileSynced(metadataTmp, `${JSON.stringify(metadata, null, 2)}\n`);
+    fs.renameSync(manifestTmp, manifestPath);
+    fs.renameSync(metadataTmp, metadataPath);
+    return true;
+  } catch (error) {
+    try { fs.rmSync(manifestTmp, { force: true }); } catch { /* ignore */ }
+    try { fs.rmSync(metadataTmp, { force: true }); } catch { /* ignore */ }
+    throw new OtaStorageError(
+      `Could not replace OTA release manifest: ${error.message}`,
+      'OTA_RELEASE_STORAGE_FAILED'
+    );
+  }
+}
+
 async function removeReleaseFiles(storageKey) {
   let resolved;
   try {
@@ -305,6 +332,7 @@ module.exports = {
   ensureReleasesRoot,
   sha256Hex,
   writeReleaseFiles,
+  replaceStoredManifest,
   removeReleaseFiles,
   readReleaseFiles,
   loadVerifiedRelease,

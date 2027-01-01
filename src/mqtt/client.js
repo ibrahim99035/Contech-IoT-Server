@@ -11,7 +11,7 @@ const net = require('net');
 const { context } = require('./context');
 const { SUBSCRIPTIONS } = require('./topics');
 const logger = require('../config/logger');
-const { ensureSharedAccount } = require('../services/mqttProvisioning');
+const mqttProvisioning = require('../services/mqttProvisioning');
 
 let embeddedBrokerServer = null;
 let embeddedBroker = null;
@@ -246,22 +246,37 @@ function subscribeAll() {
 async function connectBroker(onMessage) {
   const brokerUrl = await resolveBrokerUrl();
 
-  // Dynamic security applies default-deny ACLs to password_file users too.
-  // Ensure the shared server/legacy-board account has its role before the API
-  // connects, otherwise every publish/subscribe is silently denied.
-  if (String(process.env.MQTT_DYN_SEC_ENABLED ?? 'false').toLowerCase() === 'true') {
+  // M3: the API uses its own least-privilege broker identity (`contech-api`
+  // with role `api-server`). MQTT_USERNAME/MQTT_PASSWORD remain only as a
+  // transition fallback so existing deployments keep working until the API
+  // identity is provisioned and the shared account is disabled. There is no
+  // board fallback here: board provisioning refuses on failure.
+  const sharedUsername = mqttProvisioning.sharedAccountUsername();
+  const apiUser = process.env.MQTT_API_USERNAME || process.env.MQTT_USERNAME;
+  const apiPass = process.env.MQTT_API_PASSWORD || process.env.MQTT_PASSWORD;
+  const usingSharedIdentity = Boolean(apiUser) && apiUser === sharedUsername;
+
+  if (mqttProvisioning.isDynSecEnabled()) {
     try {
-      await ensureSharedAccount();
-      logger.info('Shared MQTT dynsec account is ready');
+      if (usingSharedIdentity) {
+        // Transition bootstrap only: give the shared account its dynsec role
+        // so the legacy API identity can connect until cutover. It is never
+        // returned as board credentials.
+        await mqttProvisioning.ensureSharedAccount();
+        logger.info('Shared MQTT dynsec account is ready (transition identity)');
+      } else if (apiUser && apiPass) {
+        await mqttProvisioning.ensureApiIdentity({ username: apiUser, password: apiPass });
+        logger.info('API MQTT dynsec identity is ready', { username: apiUser });
+      }
     } catch (error) {
-      logger.error('Could not bootstrap the shared MQTT dynsec account', { error: error.message });
+      logger.error('Could not bootstrap the API MQTT dynsec identity', { error: error.message });
     }
   }
 
   const options = {
     clientId: `home-automation-server-${Math.random().toString(16).substring(2, 10)}`,
-    username: process.env.MQTT_USERNAME,
-    password: process.env.MQTT_PASSWORD,
+    username: apiUser,
+    password: apiPass,
     clean: true,
     reconnectPeriod: 5000
   };

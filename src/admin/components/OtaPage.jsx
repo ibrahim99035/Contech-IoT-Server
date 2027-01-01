@@ -120,6 +120,13 @@ const OtaPage = () => {
   const [triggering, setTriggering] = useState(false);
 
   const [deletingId, setDeletingId] = useState(null);
+  const [rollbackRoomId, setRollbackRoomId] = useState('');
+  const [rollbackReleaseId, setRollbackReleaseId] = useState('');
+  const [rollbackBusy, setRollbackBusy] = useState(false);
+  const [replaceReleaseId, setReplaceReleaseId] = useState('');
+  const [replaceManifestFile, setReplaceManifestFile] = useState(null);
+  const [replaceResetKey, setReplaceResetKey] = useState(0);
+  const [replacing, setReplacing] = useState(false);
 
   const [statusRoomId, setStatusRoomId] = useState('');
   const [loadingStatus, setLoadingStatus] = useState(false);
@@ -241,6 +248,85 @@ const OtaPage = () => {
     }
   };
 
+  const postAction = async (fields) => {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(fields)) {
+      if (value !== undefined && value !== null) params.set(key, String(value));
+    }
+    return apiRequest(apiUrl, { method: 'POST', body: params });
+  };
+
+  const handleSetRollbackTarget = async () => {
+    if (!rollbackRoomId.trim() || !rollbackReleaseId.trim()) {
+      setError('Enter both a room ID and a release ID to pin a rollback target.');
+      return;
+    }
+    setRollbackBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const payload = await postAction({
+        action: 'set-rollback-target',
+        roomId: rollbackRoomId.trim(),
+        releaseId: rollbackReleaseId.trim()
+      });
+      const release = payload.data && payload.data.release;
+      setNotice(
+        `Pinned ${release ? `${release.version} (slot ${release.slot})` : 'release'} as rollback target for ${rollbackRoomId.trim()}.`
+      );
+      await loadOverview(false);
+    } catch (err) {
+      setError(err.message || 'Could not pin rollback target');
+    } finally {
+      setRollbackBusy(false);
+    }
+  };
+
+  const handleClearRollbackTarget = async () => {
+    if (!rollbackRoomId.trim()) {
+      setError('Enter a room ID to clear its rollback target.');
+      return;
+    }
+    setRollbackBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await postAction({ action: 'clear-rollback-target', roomId: rollbackRoomId.trim() });
+      setNotice(`Cleared rollback target for ${rollbackRoomId.trim()}.`);
+      await loadOverview(false);
+    } catch (err) {
+      setError(err.message || 'Could not clear rollback target');
+    } finally {
+      setRollbackBusy(false);
+    }
+  };
+
+  const handleReplaceManifest = async () => {
+    if (!replaceReleaseId.trim() || !replaceManifestFile) {
+      setError('Select a release ID and the replacement signed .manifest file.');
+      return;
+    }
+    setReplacing(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const form = new FormData();
+      form.append('action', 'replace-manifest');
+      form.append('id', replaceReleaseId.trim());
+      form.append('manifest', replaceManifestFile, replaceManifestFile.name);
+      const payload = await apiRequest(apiUrl, { method: 'POST', body: form });
+      const release = payload.data || {};
+      setNotice(`Replaced signed manifest for ${release.version || 'release'} (slot ${release.slot || '?'}).`);
+      setReplaceManifestFile(null);
+      setReplaceResetKey((key) => key + 1);
+      await loadOverview(false);
+    } catch (err) {
+      setError(err.message || 'Could not replace manifest');
+    } finally {
+      setReplacing(false);
+    }
+  };
+
   const handleLoadStatus = async () => {
     setLoadingStatus(true);
     setError(null);
@@ -270,6 +356,9 @@ const OtaPage = () => {
   const recentTriggers = (status && status.recentTriggers) || [];
   const observations = (status && status.observations) || [];
   const limits = (status && status.limits) || {};
+  const environmentKey = (status && status.environmentKey) || null;
+  const rollbackTargets = (status && status.rollbackTargets) || [];
+  const alerts = (status && status.alerts) || [];
   const uploadReady = Boolean(uploadFiles.bin && uploadFiles.manifest && uploadFiles.json);
 
   return (
@@ -337,6 +426,29 @@ const OtaPage = () => {
         </Box>
       ) : null}
 
+      {alerts.length > 0 ? (
+        <Box
+          style={{
+            marginBottom: 16,
+            padding: '10px 14px',
+            borderRadius: 8,
+            background: '#fff7ed',
+            border: '1px solid #fed7aa',
+            color: '#9a3412',
+            fontSize: 12,
+          }}
+        >
+          <Text style={{ fontWeight: 700, marginBottom: 4 }}>OTA alerts ({alerts.length})</Text>
+          {alerts.map((alert, index) => (
+            <Text key={alert.id || alert.code || index} style={{ fontSize: 12, display: 'block' }}>
+              {(alert.severity ? `[${String(alert.severity).toUpperCase()}] ` : '')}
+              {alert.code ? `${alert.code}: ` : ''}{alert.message || 'Review OTA storage state.'}
+              {alert.at ? ` · ${formatDate(alert.at)}` : ''}
+            </Text>
+          ))}
+        </Box>
+      ) : null}
+
       <Box
         style={{
           display: 'grid',
@@ -350,6 +462,10 @@ const OtaPage = () => {
           <Text color="grey60" style={{ fontSize: 12, marginBottom: 12 }}>
             Provide the firmware image (.bin), signed manifest (.manifest), and metadata (.json)
             sharing one base name. Image limit is {limits.maxImageSize || 520192} bytes.
+            The manifest key_id must equal the environment key:{' '}
+            <strong>{environmentKey && environmentKey.configured
+              ? environmentKey.key_id
+              : 'not configured (uploads refused)'}</strong>.
           </Text>
           <div key={uploadResetKey}>
             <Box mb="default">
@@ -421,6 +537,104 @@ const OtaPage = () => {
       </Box>
 
       <Card style={{ marginBottom: 16 }}>
+        <H3 style={{ marginTop: 0 }}>Rollback target and replacement manifest</H3>
+        <Text color="grey60" style={{ fontSize: 12, marginBottom: 12 }}>
+          A board is only downgraded with a manifest that was signed with allow_downgrade by the offline
+          signing key. Pinning a rollback target never modifies signed bytes; upload a replacement manifest
+          signed with that flag, then pin the release to one room.
+        </Text>
+        <Box
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+            gap: 16,
+          }}
+        >
+          <Box>
+            <LabelBlock htmlFor="ota-rollback-room">Room ID</LabelBlock>
+            <Input
+              id="ota-rollback-room"
+              width={1}
+              value={rollbackRoomId}
+              onChange={(event) => setRollbackRoomId(event.target.value)}
+              style={{ fontSize: 12, marginBottom: 8 }}
+            />
+            <LabelBlock htmlFor="ota-rollback-release">Retained release ID</LabelBlock>
+            <Input
+              id="ota-rollback-release"
+              width={1}
+              value={rollbackReleaseId}
+              onChange={(event) => setRollbackReleaseId(event.target.value)}
+              style={{ fontSize: 12, marginBottom: 10 }}
+            />
+            <Box style={{ display: 'flex', gap: 8 }}>
+              <Button
+                type="button"
+                variant="contained"
+                disabled={rollbackBusy || !rollbackRoomId.trim() || !rollbackReleaseId.trim()}
+                onClick={handleSetRollbackTarget}
+              >
+                {rollbackBusy ? 'Saving…' : 'Pin rollback target'}
+              </Button>
+              <Button
+                type="button"
+                variant="outlined"
+                disabled={rollbackBusy || !rollbackRoomId.trim()}
+                onClick={handleClearRollbackTarget}
+              >
+                Clear target
+              </Button>
+            </Box>
+          </Box>
+          <Box>
+            <LabelBlock htmlFor="ota-replace-release">Release ID</LabelBlock>
+            <Input
+              id="ota-replace-release"
+              width={1}
+              value={replaceReleaseId}
+              onChange={(event) => setReplaceReleaseId(event.target.value)}
+              style={{ fontSize: 12, marginBottom: 8 }}
+            />
+            <Box key={replaceResetKey}>
+              <LabelBlock htmlFor="ota-replace-manifest">Replacement signed manifest (.manifest)</LabelBlock>
+              <Input
+                id="ota-replace-manifest"
+                type="file"
+                accept=".manifest"
+                width={1}
+                onChange={(event) => {
+                  const file = event.target.files && event.target.files[0] ? event.target.files[0] : null;
+                  setReplaceManifestFile(file);
+                }}
+                style={{ marginBottom: 10 }}
+              />
+            </Box>
+            <Button
+              type="button"
+              variant="contained"
+              disabled={replacing || !replaceReleaseId.trim() || !replaceManifestFile}
+              onClick={handleReplaceManifest}
+            >
+              {replacing ? 'Replacing…' : 'Replace signed manifest'}
+            </Button>
+          </Box>
+        </Box>
+        {rollbackTargets.length > 0 ? (
+          <Box mt="lg">
+            <Text style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+              Active rollback targets ({rollbackTargets.length})
+            </Text>
+            {rollbackTargets.map((target) => (
+              <Text key={target.roomId} color="grey60" style={{ fontSize: 11, display: 'block' }}>
+                room {target.roomId} → release {target.releaseId} · hw {target.hw_rev} slot {target.slot}
+                {' '}· pinned {formatDate(target.setAt)}
+              </Text>
+            ))}
+          </Box>
+        ) : null}
+      </Card>
+
+      <Card style={{ marginBottom: 16 }}>
         <Box style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 12, flexWrap: 'wrap' }}>
           <H3 style={{ margin: 0 }}>Releases</H3>
           <Text color="grey60" style={{ fontSize: 12 }}>
@@ -438,6 +652,8 @@ const OtaPage = () => {
                   <th style={cellStyle}>Version</th>
                   <th style={cellStyle}>HW rev</th>
                   <th style={cellStyle}>Size</th>
+                  <th style={cellStyle}>Key ID</th>
+                  <th style={cellStyle}>Signed downgrade</th>
                   <th style={cellStyle}>Name</th>
                   <th style={cellStyle}>SHA-256</th>
                   <th style={cellStyle}>Created</th>
@@ -453,6 +669,23 @@ const OtaPage = () => {
                     <td style={{ ...cellStyle, fontWeight: 600 }}>{release.version}</td>
                     <td style={cellStyle}>{release.hw_rev}</td>
                     <td style={cellStyle}>{formatBytes(release.size)}</td>
+                    <td style={{ ...cellStyle, fontFamily: 'monospace' }}>
+                      {release.key_id || '—'}
+                      {' '}
+                      <Badge variant={release.matches_environment_key ? 'success' : 'danger'}>
+                        {release.matches_environment_key ? 'env match' : 'env mismatch'}
+                      </Badge>
+                      {release.manifest_replaced_at ? (
+                        <div style={{ fontSize: 11, color: '#6b7280' }}>
+                          replaced {formatDate(release.manifest_replaced_at)}
+                        </div>
+                      ) : null}
+                    </td>
+                    <td style={cellStyle}>
+                      <Badge variant={release.allow_downgrade ? 'secondary' : 'default'}>
+                        {release.allow_downgrade ? 'allow_downgrade' : 'no downgrade'}
+                      </Badge>
+                    </td>
                     <td style={cellStyle}>{release.name || '—'}</td>
                     <td style={{ ...cellStyle, fontFamily: 'monospace' }}>
                       <span title={release.sha256}>{String(release.sha256 || '').slice(0, 16)}…</span>
@@ -611,6 +844,19 @@ const OtaPage = () => {
                         ? ' · mqtt unavailable'
                         : ''}
                       {' · '}{formatDate(observation.lastTrigger.at)}
+                    </Text>
+                  ) : null}
+                  {observation.lastRefusal ? (
+                    <Text style={{ fontSize: 11, color: '#b45309' }}>
+                      refusal: {observation.lastRefusal.classification}
+                      {observation.lastRefusal.triggerId ? ` · trigger ${observation.lastRefusal.triggerId}` : ''}
+                      {observation.lastRefusal.detectedAt ? ` · ${formatDate(observation.lastRefusal.detectedAt)}` : ''}
+                    </Text>
+                  ) : null}
+                  {observation.lastDeadSessionRecovery ? (
+                    <Text color="grey60" style={{ fontSize: 11 }}>
+                      pending trigger returned after new auth: {observation.lastDeadSessionRecovery.triggerId}
+                      {' '}· {formatDate(observation.lastDeadSessionRecovery.returnedAt)}
                     </Text>
                   ) : null}
                   {observation.lastError ? (

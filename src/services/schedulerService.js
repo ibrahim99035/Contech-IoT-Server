@@ -493,7 +493,7 @@ class TaskSchedulerService {
       case 'status_change':
         const normalizedState = normalizeState(action.value);
         await Device.findByIdAndUpdate(device._id, { status: normalizedState });
-        mqttBroker.publishDeviceState(device._id, normalizedState, {
+        await mqttBroker.publishDeviceState(device._id, normalizedState, {
           updatedBy: 'task',
           taskTriggered: true,
           publishEsp: false

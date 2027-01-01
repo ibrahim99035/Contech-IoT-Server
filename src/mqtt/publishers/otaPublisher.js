@@ -17,6 +17,7 @@
 const { context } = require('../context');
 const { topics } = require('../topics');
 const logger = require('../../config/logger');
+const { guardEspPublish } = require('../../services/sharedAccountGuard');
 
 const DEFAULT_PUBLISH_CONFIRM_TIMEOUT_MS = 5000;
 
@@ -78,7 +79,8 @@ function publishChecked(topic, payload, label) {
  * @param {string|Buffer} [payload='1']
  * @returns {Promise<boolean>} true only after broker confirmation
  */
-function publishOtaCheck(boardId, payload = '1') {
+async function publishOtaCheck(boardId, payload = '1', options = {}) {
+  await guardEspPublish(boardId, options);
   return publishChecked(topics.otaCheck(boardId), payload, 'publishOtaCheck');
 }
 
@@ -88,7 +90,8 @@ function publishOtaCheck(boardId, payload = '1') {
  * @param {Buffer} manifestBuffer
  * @returns {Promise<boolean>} true only after broker confirmation
  */
-function publishOtaManifest(boardId, manifestBuffer) {
+async function publishOtaManifest(boardId, manifestBuffer, options = {}) {
+  await guardEspPublish(boardId, options);
   return publishChecked(topics.otaManifestResponse(boardId), manifestBuffer, 'publishOtaManifest');
 }
 
@@ -98,7 +101,8 @@ function publishOtaManifest(boardId, manifestBuffer) {
  * @param {Buffer} chunkPayload
  * @returns {Promise<boolean>} true only after broker confirmation
  */
-function publishOtaChunk(boardId, chunkPayload) {
+async function publishOtaChunk(boardId, chunkPayload, options = {}) {
+  await guardEspPublish(boardId, options);
   return publishChecked(topics.otaChunkResponse(boardId), chunkPayload, 'publishOtaChunk');
 }
 

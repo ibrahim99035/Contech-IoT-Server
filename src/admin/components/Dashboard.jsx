@@ -150,6 +150,8 @@ const Dashboard = () => {
   const recentUsers = data.recentUsers || [];
   const recentActivity = data.recentActivity || [];
   const system = data.system || {};
+  const failedProvisioningRooms = data.failedProvisioningRooms || [];
+  const sharedAccountGuard = data.sharedAccountGuard || {};
 
   const statCards = [
     { label: 'Users', value: stats.users ?? 0, hint: 'Registered accounts', icon: 'Users', href: resourceUrl('User') },
@@ -169,6 +171,19 @@ const Dashboard = () => {
       hint: `${stats.activeSubscriptions ?? 0} active`,
       icon: 'Calendar',
       href: resourceUrl('Subscription'),
+    },
+    {
+      label: 'Failed MQTT',
+      value: stats.failedProvisioningRooms ?? failedProvisioningRooms.length,
+      hint: 'Rooms refused provisioning',
+      icon: 'AlertTriangle',
+      href: resourceUrl('Room'),
+    },
+    {
+      label: 'Shared refused',
+      value: stats.sharedAccountRefusedTotal ?? sharedAccountGuard.sharedAccountRefusedTotal ?? 0,
+      hint: 'Defence-in-depth guard',
+      icon: 'Shield',
     },
   ];
 
@@ -283,6 +298,55 @@ const Dashboard = () => {
               </Box>
             ))
           )}
+        </Card>
+
+        <Card>
+          <H3 style={{ marginTop: 0 }}>MQTT provisioning failures</H3>
+          <Text color="grey60" style={{ fontSize: 12, marginBottom: 10 }}>
+            Rooms refused per-board credentials are kept out of the command path until reprovisioned.
+          </Text>
+          {failedProvisioningRooms.length === 0 ? (
+            <Text color="grey60">No failed provisions.</Text>
+          ) : (
+            failedProvisioningRooms.map((room) => (
+              <Box key={String(room._id)} style={{ padding: '10px 0', borderBottom: '1px solid #eef0f3' }}>
+                <Text style={{ fontWeight: 600 }}>
+                  {room.name} <span style={{ color: '#b91c1c', fontSize: 11 }}>FAILED</span>
+                </Text>
+                <Text color="grey60" style={{ fontSize: 12 }}>
+                  {room.apartment && room.apartment.name ? `${room.apartment.name} · ` : ''}
+                  {room.mqttUsername || room._id}
+                </Text>
+                {room.error ? (
+                  <Text color="grey60" style={{ fontSize: 11, marginTop: 2, wordBreak: 'break-word' }}>
+                    {room.error}
+                  </Text>
+                ) : null}
+              </Box>
+            ))
+          )}
+        </Card>
+
+        <Card>
+          <H3 style={{ marginTop: 0 }}>Shared-account guard</H3>
+          <Box style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <Text color="grey60" style={{ fontSize: 12 }}>Refusals (persisted)</Text>
+            <Text style={{ fontSize: 12, textAlign: 'right' }}>
+              {sharedAccountGuard.sharedAccountRefusedTotal ?? 0}
+            </Text>
+            <Text color="grey60" style={{ fontSize: 12 }}>Last refusal</Text>
+            <Text style={{ fontSize: 12, textAlign: 'right' }}>
+              {formatDate(sharedAccountGuard.lastSharedUseAt)}
+            </Text>
+            <Text color="grey60" style={{ fontSize: 12 }}>Last room</Text>
+            <Text style={{ fontSize: 12, textAlign: 'right' }}>
+              {sharedAccountGuard.lastRefusedRoomId || '—'}
+            </Text>
+          </Box>
+          <Text color="grey60" style={{ fontSize: 11, marginTop: 12 }}>
+            Defence in depth only. Broker-level isolation comes from disabling the shared client
+            after the API has switched to its own identity.
+          </Text>
         </Card>
 
         <Card>

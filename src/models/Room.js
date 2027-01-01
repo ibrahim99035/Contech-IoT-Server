@@ -34,6 +34,9 @@ const roomSchema = new mongoose.Schema({
   },
   mqttProvisionedAt: { type: Date },
   mqttProvisioningError: { type: String },
+  // SHA-256 fingerprint of the broker ACLs/client binding verified at
+  // provisioning time. Used to detect broker drift on retries/backfill.
+  mqttAclFingerprint: { type: String },
   esp_component_connected: { type: Boolean, default: false },
   esp_id: { type: String },
   // AES-256-GCM envelope for the 64-hex local key, bound by AAD to the room
@@ -124,23 +127,18 @@ function resetLocalKeyInUpdate(update) {
 
 // Re-pairing a room to a different board invalidates any key bound to the
 // old board. Bump the version so stale writes cannot overwrite the reset.
-roomSchema.pre('save', async function (next) {
-  try {
-    if (!this.isNew && this.isModified('esp_id')) {
-      this.localKey = undefined;
-      this.localKeyDeviceId = undefined;
-      this.localKeyUpdatedAt = new Date();
-      this.localKeyUpdatedBy = undefined;
-      this.localKeyVersion = (this.localKeyVersion || 0) + 1;
+roomSchema.pre('save', async function () {
+  if (!this.isNew && this.isModified('esp_id')) {
+    this.localKey = undefined;
+    this.localKeyDeviceId = undefined;
+    this.localKeyUpdatedAt = new Date();
+    this.localKeyUpdatedBy = undefined;
+    this.localKeyVersion = (this.localKeyVersion || 0) + 1;
+  }
+  for (const field of ['roomPassword', 'roomSecretHash']) {
+    if (this.isModified(field) && this[field] && !isBcryptHash(this[field])) {
+      this[field] = await bcrypt.hash(this[field], 10);
     }
-    for (const field of ['roomPassword', 'roomSecretHash']) {
-      if (this.isModified(field) && this[field] && !isBcryptHash(this[field])) {
-        this[field] = await bcrypt.hash(this[field], 10);
-      }
-    }
-    next();
-  } catch (error) {
-    next(error);
   }
 });
 
@@ -148,29 +146,23 @@ roomSchema.pre('save', async function (next) {
 // updateOne/updateMany/findOneAndUpdate so a genuine esp_id change cannot leave
 // a key bound to the previous board or leave the write version stale. Whole-
 // document updates that resubmit the existing esp_id must not clear the key.
-roomSchema.pre(['updateOne', 'updateMany', 'findOneAndUpdate', 'findByIdAndUpdate'], async function (next) {
-  try {
-    if (this._localKeyResetApplied) return next();
-    const update = this.getUpdate();
-    if (!updateSetsEspId(update)) return next();
-    if (!(await updateChangesEspId(this))) return next();
-    this._localKeyResetApplied = true;
-    this.setUpdate(resetLocalKeyInUpdate(update));
-    next();
-  } catch (error) {
-    next(error);
-  }
+roomSchema.pre(['updateOne', 'updateMany', 'findOneAndUpdate', 'findByIdAndUpdate'], async function () {
+  if (this._localKeyResetApplied) return;
+  const update = this.getUpdate();
+  if (!updateSetsEspId(update)) return;
+  if (!(await updateChangesEspId(this))) return;
+  this._localKeyResetApplied = true;
+  this.setUpdate(resetLocalKeyInUpdate(update));
 });
 
 // Assign esp_id before the insert. Doing this in post('save') left a window where
 // the row was indexed with no esp_id, which collided with every other such room
 // on the unique index. New rooms use the room id so the MQTT topic and the
 // persisted board identity cannot drift apart; existing rows keep their value.
-roomSchema.pre('validate', function (next) {
+roomSchema.pre('validate', function () {
   if (!this.esp_id) {
     this.esp_id = `esp_${this._id}`;
   }
-  next();
 });
 
 // Uniqueness only applies to rooms that actually have an esp_id, so that any
@@ -187,6 +179,7 @@ roomSchema.set('toJSON', {
     delete ret.roomPassword;
     delete ret.roomSecretHash;
     delete ret.mqttProvisioningError;
+    delete ret.mqttAclFingerprint;
     delete ret.localKey;
     delete ret.localKeyDeviceId;
     delete ret.localKeyVersion;

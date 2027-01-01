@@ -4,11 +4,7 @@ const Device = require('../../../models/Device');
 const mongoose = require('mongoose');
 const logger = require('../../../config/logger');
 const accessService = require('../../../services/accessService');
-const {
-  isMqttProvisioningEnabled,
-  deprovisionBoard,
-  mqttUsernameForRoom
-} = require('../../../services/mqttProvisioning');
+const mqttProvisioning = require('../../../services/mqttProvisioning');
 
 exports.deleteRoom = async (req, res) => {
   const roomId = req.params.id;
@@ -44,13 +40,17 @@ exports.deleteRoom = async (req, res) => {
   }
 
   // Best-effort broker cleanup. The room is already gone from the database, so
-  // a broker failure must not turn a successful delete into a 500. Skip the
-  // attempt entirely for legacy rooms while per-board credentials are off.
-  if (room.mqttUsername || isMqttProvisioningEnabled()) {
+  // a broker failure must not turn a successful delete into a 500. Remove the
+  // board client and role deterministically whenever this room could have had
+  // per-board credentials.
+  const hadBoardCredentials = Boolean(room.mqttUsername)
+    || room.mqttProvisioningStatus !== 'disabled'
+    || mqttProvisioning.isMqttProvisioningEnabled();
+  if (hadBoardCredentials) {
     try {
-      await deprovisionBoard({
+      await mqttProvisioning.deprovisionBoard({
         roomId,
-        username: room.mqttUsername || mqttUsernameForRoom(roomId)
+        username: room.mqttUsername || mqttProvisioning.mqttUsernameForRoom(roomId)
       });
     } catch (error) {
       logger.warn('Could not remove MQTT credentials for deleted room', {

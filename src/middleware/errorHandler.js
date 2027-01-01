@@ -42,11 +42,14 @@ function errorHandler(err, req, res, _next) {
 
   // Operational errors (AppError) — safe to return to client
   if (err.isOperational) {
-    return res.status(err.statusCode).json({
+    const body = {
       success: false,
       message: err.message,
       code: err.code
-    });
+    };
+    if (err.error) body.error = err.error;
+    if (err.roomId) body.roomId = String(err.roomId);
+    return res.status(err.statusCode).json(body);
   }
 
   // Mongoose validation errors

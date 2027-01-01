@@ -27,18 +27,16 @@ const logger = require('../config/logger');
 function registerTaskEventHandlers() {
   taskEvents.on('task-executed', async (task) => {
     try {
-      context.client.publish(
-        `home-automation/${task.device._id}/task`,
-        JSON.stringify({
-          taskId: task._id,
-          status: 'executed',
-          message: `Task "${task.name}" was executed.`,
-          timestamp: new Date()
-        })
-      );
+      const roomId = task.device.room ? task.device.room.toString() : undefined;
+      await devicePublisher.publishDeviceTask(task.device._id, {
+        taskId: task._id,
+        status: 'executed',
+        message: `Task "${task.name}" was executed.`,
+        timestamp: new Date()
+      }, { roomId });
 
       if (task.device.room) {
-        espPublisher.publishEspTaskUpdate(task.device.room.toString(), {
+        await espPublisher.publishEspTaskUpdate(task.device.room.toString(), {
           _id: task._id,
           device: task.device,
           status: 'executed',
@@ -52,18 +50,16 @@ function registerTaskEventHandlers() {
 
   taskEvents.on('task-failed', async (task, error) => {
     try {
-      context.client.publish(
-        `home-automation/${task.device._id}/task`,
-        JSON.stringify({
-          taskId: task._id,
-          status: 'failed',
-          message: `Task "${task.name}" failed: ${error}`,
-          timestamp: new Date()
-        })
-      );
+      const roomId = task.device.room ? task.device.room.toString() : undefined;
+      await devicePublisher.publishDeviceTask(task.device._id, {
+        taskId: task._id,
+        status: 'failed',
+        message: `Task "${task.name}" failed: ${error}`,
+        timestamp: new Date()
+      }, { roomId });
 
       if (task.device.room) {
-        espPublisher.publishEspTaskUpdate(task.device.room.toString(), {
+        await espPublisher.publishEspTaskUpdate(task.device.room.toString(), {
           _id: task._id,
           device: task.device,
           status: 'failed',
@@ -126,6 +122,8 @@ const facade = {
   publishEspStateUpdate: espPublisher.publishEspStateUpdate,
   publishEspRoomStateUpdate: espPublisher.publishEspRoomStateUpdate,
   publishEspTaskUpdate: espPublisher.publishEspTaskUpdate,
+  publishDeviceTask: devicePublisher.publishDeviceTask,
+  publishDeviceStatus: devicePublisher.publishDeviceStatus,
   getEspRoomMapping: (espId) => espRoomMappings.get(espId),
   removeEspRoomMapping: (espId) => espRoomMappings.delete(espId),
   handleEspDisconnection,

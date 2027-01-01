@@ -73,7 +73,7 @@ async function handleRoomStateMessage(roomId, payload) {
         updatedBy: 'mqtt'
       });
 
-      publishEspRoomStateUpdate(roomId, updatedDevices);
+      await publishEspRoomStateUpdate(roomId, updatedDevices);
     }
 
     logger.debug('Updated devices in room via MQTT', { roomId, count: updatedDevices.length });

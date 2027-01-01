@@ -238,11 +238,10 @@ taskSchema.methods.getFormattedNextExecution = function() {
 };
 
 // Pre-save hook to update nextExecution
-taskSchema.pre('save', function(next) {
+taskSchema.pre('save', function() {
   if (this.isNew || this.isModified('schedule') || this.isModified('timezone')) {
     this.updateNextExecution();
   }
-  next();
 });
 
 // Indexes for query performance

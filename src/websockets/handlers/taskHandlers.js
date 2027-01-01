@@ -14,29 +14,26 @@ function taskTargetIds(taskData) {
   };
 }
 
-function publishTaskEvent(taskData, status, message) {
+async function publishTaskEvent(taskData, status, message) {
   const { taskId, deviceId, creatorId } = taskTargetIds(taskData);
 
   if (!deviceId) return;
 
   try {
-    if (mqttBroker.client && mqttBroker.client.connected) {
-      mqttBroker.client.publish(
-        `home-automation/${deviceId}/task`,
-        JSON.stringify({
-          taskId,
-          status,
-          message,
-          timestamp: new Date(),
-          device: deviceId,
-          creator: creatorId,
-          action: taskData.action,
-          deleted: Boolean(taskData.deleted)
-        }),
-        { qos: 1 }
-      );
-      logger.info(`Task ${status} published to MQTT for device ${deviceId}`);
-    }
+    const roomId = taskData.device && taskData.device.room
+      ? String(taskData.device.room)
+      : undefined;
+    await mqttBroker.publishDeviceTask(deviceId, {
+      taskId,
+      status,
+      message,
+      timestamp: new Date(),
+      device: deviceId,
+      creator: creatorId,
+      action: taskData.action,
+      deleted: Boolean(taskData.deleted)
+    }, { roomId });
+    logger.info(`Task ${status} published to MQTT for device ${deviceId}`);
   } catch (mqttError) {
     logger.error(`Error publishing task ${status} to MQTT:`, mqttError);
   }
@@ -73,7 +70,7 @@ function registerTaskHandlers(io) {
         });
       }
 
-      publishTaskEvent(taskData, 'executed', `Task "${taskData.name}" was executed.`);
+      await publishTaskEvent(taskData, 'executed', `Task "${taskData.name}" was executed.`);
     } catch (error) {
       logger.error('Error broadcasting task execution:', error);
     }
@@ -110,7 +107,7 @@ function registerTaskHandlers(io) {
         });
       }
 
-      publishTaskEvent(taskData, 'failed', message);
+      await publishTaskEvent(taskData, 'failed', message);
     } catch (error) {
       logger.error('Error broadcasting task failure:', error);
     }

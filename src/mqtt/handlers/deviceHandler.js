@@ -45,7 +45,7 @@ async function handleDeviceStateMessage(deviceId, payload) {
         updatedBy: 'mqtt'
       });
 
-      publishEspStateUpdate(device.room.toString(), deviceId, newState, device.order);
+      await publishEspStateUpdate(device.room.toString(), deviceId, newState, device.order);
     }
 
     logger.debug('Device state updated via MQTT', { deviceId, newState });

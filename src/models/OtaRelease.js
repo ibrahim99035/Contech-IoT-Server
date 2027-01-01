@@ -67,6 +67,15 @@ const otaReleaseSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',
     default: null
+  },
+  manifest_replaced_at: {
+    type: Date,
+    default: null
+  },
+  manifest_replaced_by: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null
   }
 }, { timestamps: true });
 

@@ -100,7 +100,7 @@ function registerHandlers(io, socket) {
 
         // The room-ESP socket already applied these updates; publish for
         // MQTT/ESP subscribers without re-processing the server's own echo.
-        mqttBroker.publishRoomState(socket.room._id, updatedDevices, {
+        await mqttBroker.publishRoomState(socket.room._id, updatedDevices, {
           updatedBy: 'esp',
           suppressEcho: true
         });

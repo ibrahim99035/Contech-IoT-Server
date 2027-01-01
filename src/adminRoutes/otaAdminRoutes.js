@@ -143,6 +143,44 @@ function uploadOtaFiles(req, res, next) {
  *       200: { description: OTA status for the room }
  */
 
+
+/**
+ * @openapi
+ * /admin/dashboard/ota/rollback-targets:
+ *   get:
+ *     summary: Admin - List per-room OTA rollback targets
+ *     tags: [Admin OTA]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200: { description: Rollback targets }
+ *
+ * /admin/dashboard/ota/rollback-targets/{roomId}:
+ *   put:
+ *     summary: Admin - Pin a retained release as a room rollback target
+ *     tags: [Admin OTA]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200: { description: Target pinned }
+ *   delete:
+ *     summary: Admin - Clear a room rollback target
+ *     tags: [Admin OTA]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200: { description: Target cleared }
+ *
+ * /admin/dashboard/ota/releases/{id}/manifest:
+ *   post:
+ *     summary: Admin - Replace a release manifest with a signed allow-downgrade replacement
+ *     tags: [Admin OTA]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200: { description: Manifest replaced }
+ */
+
 router.post(
   '/releases',
   protect,
@@ -153,6 +191,13 @@ router.post(
 router.get('/releases', protect, authorizeRoles('admin'), otaController.listReleases);
 router.get('/releases/:id', protect, authorizeRoles('admin'), otaController.getReleaseById);
 router.delete('/releases/:id', protect, authorizeRoles('admin'), otaController.deleteRelease);
+router.post('/releases/:id/manifest', protect, authorizeRoles('admin'), uploadOtaFiles, otaController.replaceReleaseManifest);
+router.get('/rollback-targets', protect, authorizeRoles('admin'), otaController.listRollbackTargets);
+router.put('/rollback-targets/:roomId', protect, authorizeRoles('admin'), otaController.setRollbackTarget);
+router.delete('/rollback-targets/:roomId', protect, authorizeRoles('admin'), otaController.clearRollbackTarget);
+router.post('/rollback-targets', protect, authorizeRoles('admin'), otaController.setRollbackTarget);
+router.post('/rollback-targets/clear', protect, authorizeRoles('admin'), otaController.clearRollbackTarget);
+router.post('/reconcile', protect, authorizeRoles('admin'), otaController.reconcileStorage);
 router.post('/trigger', protect, authorizeRoles('admin'), otaController.triggerUpdate);
 router.get('/status', protect, authorizeRoles('admin'), otaController.getStatus);
 router.get('/status/:roomId', protect, authorizeRoles('admin'), otaController.getStatus);

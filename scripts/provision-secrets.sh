@@ -9,6 +9,7 @@
 # Provisions:
 #   - mongodb/keyfile        (replica-set keyFile, mode 400, uid:gid 999)
 #   - mosquitto/config/passwd (MQTT credentials from MQTT_USERNAME/MQTT_PASSWORD)
+#   - dynsec admin credentials in .env (generated if missing/placeholder)
 #   - mosquitto/certs/*       (TLS cert for the broker, from nginx/ssl)
 #   - local-key keyring       (validated; encrypted backup kept outside the repo,
 #                              passphrase in a separate private directory)
@@ -35,6 +36,20 @@ get_env() {
   # Print the last KEY=value line's value, stripping one pair of quotes.
   [ -f .env ] || return 0
   sed -n "s/^$1=//p" .env | tail -n1 | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"
+}
+
+set_env() {
+  # Persist a value in .env for compose variable substitution and the API.
+  key="$1"
+  value="$2"
+  if [ -f .env ] && grep -q "^${key}=" .env; then
+    tmp="$(mktemp .env.XXXXXX)"
+    awk -v k="$key" -v v="$value" 'index($0, k "=") == 1 { print k "=" v; next } { print }' .env > "$tmp"
+    cat "$tmp" > .env
+    rm -f "$tmp"
+  else
+    printf '%s=%s\n' "$key" "$value" >> .env
+  fi
 }
 
 # ── 1. MongoDB replica-set keyfile ──────────────────────────────────────────
@@ -95,6 +110,26 @@ if ! docker run --rm -u 1883:1883 --entrypoint sh \
   exit 1
 fi
 log "synced MQTT user $MQTT_USERNAME in $PASSFILE"
+
+# ── 2b. Mosquitto dynamic security admin bootstrap ──────────────────────────
+# The broker loads the dynamic-security plugin unconditionally and initializes
+# mosquitto/data/dynamic-security.json on first boot from these credentials.
+# Generate a password if .env only has the example placeholder or no value, so
+# a fresh deploy cannot start a broker that exits waiting for admin credentials.
+DYN_USER="${MQTT_DYN_SEC_ADMIN_USERNAME:-$(get_env MQTT_DYN_SEC_ADMIN_USERNAME)}"
+case "$DYN_USER" in ""|"<dynsec-admin-username>") DYN_USER="contech-dynsec-admin" ;; esac
+DYN_PASS="${MQTT_DYN_SEC_ADMIN_PASSWORD:-$(get_env MQTT_DYN_SEC_ADMIN_PASSWORD)}"
+case "$DYN_PASS" in
+  ""|"<dynsec-admin-password>")
+    DYN_PASS="$(openssl rand -hex 24)"
+    log "generated MQTT_DYN_SEC_ADMIN_PASSWORD for dynsec bootstrap"
+    ;;
+esac
+ENV_DYN_USER="$(get_env MQTT_DYN_SEC_ADMIN_USERNAME)"
+case "$ENV_DYN_USER" in ""|"<dynsec-admin-username>") set_env MQTT_DYN_SEC_ADMIN_USERNAME "$DYN_USER" ;; esac
+ENV_DYN_PASS="$(get_env MQTT_DYN_SEC_ADMIN_PASSWORD)"
+case "$ENV_DYN_PASS" in ""|"<dynsec-admin-password>") set_env MQTT_DYN_SEC_ADMIN_PASSWORD "$DYN_PASS" ;; esac
+log "dynamic security admin $DYN_USER configured; state initializes on first broker boot"
 
 # ── 3. TLS certificates (verify + fan out to the broker) ────────────────────
 if [ -s nginx/ssl/contech-iot.com.fullchain.pem ] && [ -s nginx/ssl/contech-iot.com.privkey.pem ]; then

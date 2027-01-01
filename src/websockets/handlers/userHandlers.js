@@ -36,7 +36,7 @@ function registerHandlers(io, socket) {
         userId: socket.user._id
       });
       
-      mqttBroker.publishDeviceState(device._id, newState, {
+      await mqttBroker.publishDeviceState(device._id, newState, {
         updatedBy: 'user',
         userId: socket.user._id.toString(),
         suppressEcho: true

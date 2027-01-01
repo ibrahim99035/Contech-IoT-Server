@@ -25,6 +25,7 @@ const topics = {
   espRoomStateUpdate: (roomId) => `home-automation/esp/room/${roomId}/state-update`,
   espRoomBulkUpdate: (roomId) => `home-automation/esp/room/${roomId}/bulk-update`,
   espRoomTaskUpdate: (roomId) => `home-automation/esp/room/${roomId}/task-update`,
+  roomCommand: (roomId) => `home-automation/esp/room/${roomId}/cmd`,
   otaCheck: (boardId) => `home-automation/esp/${boardId}/ota/check`,
   otaManifestResponse: (boardId) => `home-automation/esp/${boardId}/ota/res/manifest`,
   otaChunkResponse: (boardId) => `home-automation/esp/${boardId}/ota/res/chunk`,

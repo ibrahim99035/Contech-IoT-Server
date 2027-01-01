@@ -88,7 +88,7 @@ module.exports = (io) => {
           return socket.emit('error', { message: 'State value is required' });
         }
         const newState = normalizeState(data.state);
-        mqttBroker.publishDeviceState(socket.device._id, newState, {
+        await mqttBroker.publishDeviceState(socket.device._id, newState, {
           updatedBy: 'device',
           deviceId: socket.device._id.toString(),
           room: socket.room._id.toString(),
@@ -109,7 +109,7 @@ module.exports = (io) => {
         if (socket.room._id.toString() !== data.roomId) {
           return socket.emit('error', { message: 'Reported room ID does not match authenticated room.' });
         }
-        mqttBroker.publishRoomState(data.roomId, data.updates, {
+        await mqttBroker.publishRoomState(data.roomId, data.updates, {
           updatedBy: 'esp-room-report',
           deviceId: socket.device._id.toString(),
           publishEsp: false

@@ -38,12 +38,11 @@ function slugify(value) {
     .slice(0, 60);
 }
 
-organizationSchema.pre('validate', function assignSlug(next) {
+organizationSchema.pre('validate', function assignSlug() {
   if (!this.slug) {
     const base = slugify(this.name) || 'portfolio';
     this.slug = `${base}-${Math.random().toString(36).slice(2, 8)}`;
   }
-  next();
 });
 
 module.exports = mongoose.model('Organization', organizationSchema);

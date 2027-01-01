@@ -127,12 +127,12 @@ services:
       - ./mosquitto/logs:/mosquitto/log
       - ./mosquitto/certs:/mosquitto/certs:ro
     environment:
-      MQTT_DYN_SEC_ENABLED: ${MQTT_DYN_SEC_ENABLED:-false}
+      MQTT_DYN_SEC_ENABLED: ${MQTT_DYN_SEC_ENABLED:-true}
       MQTT_DYN_SEC_ADMIN_USERNAME: ${MQTT_DYN_SEC_ADMIN_USERNAME:-contech-dynsec-admin}
       MQTT_DYN_SEC_ADMIN_PASSWORD: ${MQTT_DYN_SEC_ADMIN_PASSWORD:-}
     networks:
       - contech-network
-    # The wrapper keeps the existing config unless MQTT_DYN_SEC_ENABLED=true.
+    # Initializes dynsec state on first boot; plugin block is always loaded.
     command: /mosquitto/dynsec-entrypoint.sh
     logging: *default-logging
 

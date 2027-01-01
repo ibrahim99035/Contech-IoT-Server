@@ -160,7 +160,7 @@ function registerHandlers(io, socket) {
           updates: updatedDevices
         });
 
-        mqttBroker.publishRoomState(room._id, updatedDevices, {
+        await mqttBroker.publishRoomState(room._id, updatedDevices, {
           updatedBy: 'user',
           userId: socket.user._id.toString(),
           suppressEcho: true

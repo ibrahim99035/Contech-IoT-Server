@@ -7,13 +7,7 @@ const { checkRoomLimits } = require('../../../middleware/checkSubscriptionLimits
 const { generateRoomSecret, isRoomSecretGenerationEnabled } = require('../../../utils/roomSecret');
 const accessService = require('../../../services/accessService');
 const logger = require('../../../config/logger');
-const {
-  isMqttProvisioningEnabled,
-  generateMqttPassword,
-  mqttUsernameForRoom,
-  provisionBoard,
-  deprovisionBoard
-} = require('../../../services/mqttProvisioning');
+const mqttProvisioning = require('../../../services/mqttProvisioning');
 
 exports.createRoom = async (req, res) => {
   let session = null;
@@ -85,6 +79,7 @@ exports.createRoom = async (req, res) => {
     delete roomData.mqttProvisioningStatus;
     delete roomData.mqttProvisionedAt;
     delete roomData.mqttProvisioningError;
+    delete roomData.mqttAclFingerprint;
     delete roomData.localKey;
     delete roomData.localKeyDeviceId;
     delete roomData.localKeyVersion;
@@ -123,72 +118,72 @@ exports.createRoom = async (req, res) => {
       roomIdCreated = room._id;
     }
 
-    // Provision per-board MQTT credentials after the room exists. A broker or
-    // dynsec failure is deliberately soft: the room is still usable through
-    // the shared board account while the operator fixes provisioning.
+    // Per-board MQTT credentials are mandatory. There is no shared-account
+    // fallback: a provisioning failure marks the room failed and refuses the
+    // request with 503 and no credentials.
+    const mqttUsername = mqttProvisioning.mqttUsernameForRoom(roomIdCreated.toString());
+    const mqttPassword = mqttProvisioning.generateMqttPassword();
+    const createdRoom = await Room.findById(roomIdCreated);
     let mqttCredentials = null;
-    if (isMqttProvisioningEnabled()) {
-      const mqttUsername = mqttUsernameForRoom(roomIdCreated.toString());
-      const mqttPassword = generateMqttPassword();
-      const createdRoom = await Room.findById(roomIdCreated);
 
-      try {
-        await provisionBoard({
-          roomId: roomIdCreated.toString(),
-          espId: createdRoom.esp_id,
-          username: mqttUsername,
-          password: mqttPassword
-        });
+    try {
+      const provisioned = await mqttProvisioning.provisionBoard({
+        roomId: roomIdCreated.toString(),
+        espId: createdRoom.esp_id,
+        username: mqttUsername,
+        password: mqttPassword
+      });
 
+      createdRoom.mqttUsername = mqttUsername;
+      createdRoom.mqttCredentialVersion = (createdRoom.mqttCredentialVersion || 0) + 1;
+      createdRoom.mqttProvisioningStatus = 'ready';
+      createdRoom.mqttProvisionedAt = new Date();
+      createdRoom.mqttProvisioningError = undefined;
+      createdRoom.mqttAclFingerprint = (provisioned && provisioned.fingerprint)
+        || mqttProvisioning.boardAclFingerprint(roomIdCreated.toString(), createdRoom.esp_id);
+      await createdRoom.save();
+      mqttCredentials = { mqtt_user: mqttUsername, mqtt_pass: mqttPassword };
+    } catch (provisionError) {
+      logger.error('Per-board MQTT provisioning refused for new room', {
+        roomId: roomIdCreated.toString(),
+        error: provisionError.message
+      });
+      // Rollback is performed inside provisionBoard before refusing. Make a
+      // best-effort cleanup call for the case where persistence failed after a
+      // successful broker apply, so no orphan client/role remains.
+      if (!(provisionError instanceof mqttProvisioning.ProvisioningRefused)) {
         try {
-          createdRoom.mqttUsername = mqttUsername;
-          createdRoom.mqttCredentialVersion = (createdRoom.mqttCredentialVersion || 0) + 1;
-          createdRoom.mqttProvisioningStatus = 'ready';
-          createdRoom.mqttProvisionedAt = new Date();
-          createdRoom.mqttProvisioningError = undefined;
-          await createdRoom.save();
-          mqttCredentials = { mqtt_user: mqttUsername, mqtt_pass: mqttPassword };
-        } catch (saveError) {
-          // The broker client exists but the room could not record it. Remove
-          // the orphan rather than handing out credentials we cannot track.
-          logger.error('Failed to persist provisioned MQTT credentials', {
+          await mqttProvisioning.deprovisionBoard({
             roomId: roomIdCreated.toString(),
-            error: saveError.message
+            username: mqttUsername
           });
-          try {
-            await deprovisionBoard({ roomId: roomIdCreated.toString(), username: mqttUsername });
-          } catch (cleanupError) {
-            logger.error('Failed to clean up orphaned MQTT board client', {
-              roomId: roomIdCreated.toString(),
-              error: cleanupError.message
-            });
-          }
-        }
-      } catch (provisionError) {
-        logger.warn('Per-board MQTT provisioning failed; using shared-account fallback', {
-          roomId: roomIdCreated.toString(),
-          error: provisionError.message
-        });
-        try {
-          await deprovisionBoard({ roomId: roomIdCreated.toString(), username: mqttUsername });
         } catch (cleanupError) {
           logger.warn('Could not clean up partial MQTT provisioning', {
             roomId: roomIdCreated.toString(),
             error: cleanupError.message
           });
         }
-        try {
-          createdRoom.mqttUsername = mqttUsername;
-          createdRoom.mqttProvisioningStatus = 'failed';
-          createdRoom.mqttProvisioningError = String(provisionError.message || provisionError).slice(0, 500);
-          await createdRoom.save();
-        } catch (saveError) {
-          logger.error('Failed to record MQTT provisioning failure', {
-            roomId: roomIdCreated.toString(),
-            error: saveError.message
-          });
-        }
       }
+      try {
+        const failedRoom = await Room.findById(roomIdCreated);
+        if (failedRoom) {
+          failedRoom.mqttUsername = mqttUsername;
+          failedRoom.mqttProvisioningStatus = 'failed';
+          failedRoom.mqttProvisioningError = String(provisionError.message || provisionError).slice(0, 500);
+          failedRoom.mqttAclFingerprint = undefined;
+          await failedRoom.save();
+        }
+      } catch (saveError) {
+        logger.error('Failed to record MQTT provisioning failure', {
+          roomId: roomIdCreated.toString(),
+          error: saveError.message
+        });
+      }
+      return res.status(503).json({
+        success: false,
+        message: 'MQTT provisioning refused for this board.',
+        code: 'PROVISIONING_REFUSED'
+      });
     }
 
     const populatedRoom = await Room.findById(roomIdCreated)
@@ -201,6 +196,7 @@ exports.createRoom = async (req, res) => {
     delete room.roomPassword;
     delete room.roomSecretHash;
     delete room.mqttProvisioningError;
+    delete room.mqttAclFingerprint;
     delete room.localKey;
     delete room.localKeyDeviceId;
     delete room.localKeyVersion;

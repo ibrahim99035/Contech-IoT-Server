@@ -9,6 +9,7 @@ const Room = require('../../models/Room');
 const { normalizeState } = require('../../websockets/utils/stateUtils');
 const { publishEspAuthResponse, publishEspCompactResponse } = require('../publishers/espPublisher');
 const { updateRoomEspStatus } = require('./roomHandler');
+const otaService = require('../../services/otaService');
 const logger = require('../../config/logger');
 
 const ESP_ROOM_ID_PATTERN = /^esp_([0-9a-f]{24})$/i;
@@ -129,12 +130,12 @@ async function handleEspAuthMessage(espId, payload) {
     const { roomId, roomPassword } = payload;
 
     if (!roomId) {
-      return publishEspAuthResponse(espId, { success: false, error: 'Room ID is required' });
+      return await publishEspAuthResponse(espId, { success: false, error: 'Room ID is required' });
     }
 
     const room = await Room.findById(roomId);
     if (!room) {
-      return publishEspAuthResponse(espId, { success: false, error: 'Room not found' });
+      return await publishEspAuthResponse(espId, { success: false, error: 'Room not found' });
     }
 
     const bindingEnabled = String(process.env.ESP_ID_BINDING_ENABLED ?? 'true').toLowerCase() !== 'false';
@@ -145,7 +146,7 @@ async function handleEspAuthMessage(espId, payload) {
         roomId,
         roomEspId: room.esp_id
       });
-      return publishEspAuthResponse(espId, {
+      return await publishEspAuthResponse(espId, {
         success: false,
         error: 'ESP ID does not belong to this room'
       });
@@ -154,12 +155,12 @@ async function handleEspAuthMessage(espId, payload) {
     if (room.roomPassword || room.roomSecretHash) {
       if (!roomPassword) {
         await clearFailedAuthPresence(espId, roomId);
-        return publishEspAuthResponse(espId, { success: false, error: 'Room password required' });
+        return await publishEspAuthResponse(espId, { success: false, error: 'Room password required' });
       }
       const isMatch = await room.matchRoomPassword(roomPassword);
       if (!isMatch) {
         await clearFailedAuthPresence(espId, roomId);
-        return publishEspAuthResponse(espId, { success: false, error: 'Invalid room password' });
+        return await publishEspAuthResponse(espId, { success: false, error: 'Invalid room password' });
       }
     }
 
@@ -184,8 +185,17 @@ async function handleEspAuthMessage(espId, payload) {
 
     await updateRoomEspStatus(roomId, true);
     subscribeEspToRoom(espId, roomId);
+    try {
+      await otaService.recordBoardAuthentication({ roomId, boardId: espId });
+    } catch (error) {
+      logger.error('Could not record OTA authentication epoch', {
+        espId,
+        roomId,
+        error: error.message
+      });
+    }
 
-    publishEspAuthResponse(espId, {
+    await publishEspAuthResponse(espId, {
       success: true,
       roomId,
       roomName: room.name,
@@ -200,7 +210,7 @@ async function handleEspAuthMessage(espId, payload) {
     logger.info('ESP authenticated for room', { espId, roomName: room.name, deviceCount: devices.length });
   } catch (error) {
     logger.error('Error handling ESP auth', { espId, error: error.message });
-    publishEspAuthResponse(espId, { success: false, error: 'Server error during authentication' });
+    await publishEspAuthResponse(espId, { success: false, error: 'Server error during authentication' });
   }
 }
 
@@ -215,7 +225,7 @@ async function handleEspCompactStateMessage(espId, compactMessage, payload) {
     const compactState = payload.compactState || compactMessage.trim();
 
     if (typeof compactState !== 'string' || compactState.length !== 2) {
-      return publishEspCompactResponse(espId, {
+      return await publishEspCompactResponse(espId, {
         success: false,
         error: 'Compact state must be exactly 2 digits'
       });
@@ -225,14 +235,14 @@ async function handleEspCompactStateMessage(espId, compactMessage, payload) {
     const stateIndicator = compactState[1];
 
     if (isNaN(deviceOrder) || deviceOrder < 1 || deviceOrder > 6) {
-      return publishEspCompactResponse(espId, {
+      return await publishEspCompactResponse(espId, {
         success: false,
         error: 'Invalid device order (must be 1-6)'
       });
     }
 
     if (stateIndicator !== '0' && stateIndicator !== '1') {
-      return publishEspCompactResponse(espId, {
+      return await publishEspCompactResponse(espId, {
         success: false,
         error: 'Invalid state indicator (must be 0 or 1)'
       });
@@ -240,7 +250,7 @@ async function handleEspCompactStateMessage(espId, compactMessage, payload) {
 
     const espMapping = espRoomMappings.get(espId);
     if (!espMapping) {
-      return publishEspCompactResponse(espId, {
+      return await publishEspCompactResponse(espId, {
         success: false,
         error: 'ESP not authenticated. Please authenticate first.'
       });
@@ -250,7 +260,7 @@ async function handleEspCompactStateMessage(espId, compactMessage, payload) {
 
     const device = await Device.findOne({ room: roomId, order: deviceOrder });
     if (!device) {
-      return publishEspCompactResponse(espId, {
+      return await publishEspCompactResponse(espId, {
         success: false,
         error: `No device found at order ${deviceOrder} in room`
       });
@@ -280,7 +290,7 @@ async function handleEspCompactStateMessage(espId, compactMessage, payload) {
       });
     }
 
-    publishEspCompactResponse(espId, {
+    await publishEspCompactResponse(espId, {
       success: true,
       deviceOrder,
       newState: normalizedState,
@@ -291,7 +301,7 @@ async function handleEspCompactStateMessage(espId, compactMessage, payload) {
     logger.debug('ESP compact update processed', { espId, device: device.name, deviceOrder, state: normalizedState });
   } catch (error) {
     logger.error('Error handling ESP compact state', { espId, error: error.message });
-    publishEspCompactResponse(espId, {
+    await publishEspCompactResponse(espId, {
       success: false,
       error: 'Server error processing compact state'
     });

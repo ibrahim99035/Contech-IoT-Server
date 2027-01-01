@@ -341,7 +341,7 @@ async function executeCommand({ platform, user, deviceId, command, params, reque
 
     await device.save();
 
-    mqttBroker.publishDeviceState(device._id, device.status, {
+    await mqttBroker.publishDeviceState(device._id, device.status, {
       updatedBy: 'voice',
       platform,
       userId: String(user._id),

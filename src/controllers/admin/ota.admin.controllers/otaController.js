@@ -9,6 +9,7 @@
 
 const logger = require('../../../config/logger');
 const otaService = require('../../../services/otaService');
+const { reconcileOtaStorage } = require('../../../services/otaReconciliation');
 
 function sendError(res, error) {
   if (error && error.name === 'OtaServiceError') {
@@ -116,11 +117,78 @@ async function getStatus(req, res) {
   }
 }
 
+
+async function listRollbackTargets(req, res) {
+  try {
+    const roomId = req.query.roomId || req.params.roomId || undefined;
+    const targets = await otaService.listRollbackTargets({ roomId });
+    return res.status(200).json({ success: true, count: targets.length, data: targets });
+  } catch (error) {
+    return sendError(res, error);
+  }
+}
+
+async function setRollbackTarget(req, res) {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const roomId = req.params.roomId || body.roomId || req.query.roomId;
+    const releaseId = body.releaseId || body.release_id || req.query.releaseId;
+    const release = await otaService.setRollbackTarget({
+      roomId,
+      releaseId,
+      setBy: req.user ? req.user._id : null
+    });
+    return res.status(200).json({ success: true, data: { roomId: String(roomId), release } });
+  } catch (error) {
+    return sendError(res, error);
+  }
+}
+
+async function clearRollbackTarget(req, res) {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const roomId = req.params.roomId || body.roomId || req.query.roomId;
+    const result = await otaService.clearRollbackTarget({ roomId });
+    return res.status(200).json({ success: true, data: result });
+  } catch (error) {
+    return sendError(res, error);
+  }
+}
+
+async function replaceReleaseManifest(req, res) {
+  try {
+    const files = Array.isArray(req.files) ? req.files : [];
+    const manifestFile = files.find((file) => file && (file.fieldname === 'manifest' || files.length === 1));
+    const release = await otaService.replaceReleaseManifest({
+      releaseId: req.params.id,
+      manifestFile,
+      replacedBy: req.user ? req.user._id : null
+    });
+    return res.status(200).json({ success: true, data: release });
+  } catch (error) {
+    return sendError(res, error);
+  }
+}
+
+async function reconcileStorage(req, res) {
+  try {
+    const result = await reconcileOtaStorage({ notify: true });
+    return res.status(200).json({ success: true, data: result });
+  } catch (error) {
+    return sendError(res, error);
+  }
+}
+
 module.exports = {
   uploadRelease,
   listReleases,
   getReleaseById,
   deleteRelease,
   triggerUpdate,
-  getStatus
+  getStatus,
+  listRollbackTargets,
+  setRollbackTarget,
+  clearRollbackTarget,
+  replaceReleaseManifest,
+  reconcileStorage
 };

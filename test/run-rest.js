@@ -17,6 +17,7 @@ const mongoose = require('mongoose');
 
 const { startServer } = require('./lib/bootstrap');
 const { request } = require('./lib/httpClient');
+const { installProvisioningStub } = require('./lib/provisioningStub');
 const User = require('../src/models/User');
 const Apartment = require('../src/models/Apartment');
 const Room = require('../src/models/Room');
@@ -64,6 +65,9 @@ async function main() {
   process.env.PORT = String(PORT);
   process.env.NODE_ENV = 'test';
   process.env.MQTT_BROKER_URL = process.env.MQTT_BROKER_URL || 'mqtt://127.0.0.1:1885';
+  // This suite is not exercising the broker; use the test-only stub so room
+  // creation's mandatory per-board provisioning succeeds without Mosquitto.
+  installProvisioningStub();
 
   try {
     await startServer({ httpPort: PORT, mongoUri: process.env.MONGODB_URI });

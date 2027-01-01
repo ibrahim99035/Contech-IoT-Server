@@ -51,7 +51,10 @@ const User = require('../src/models/User');
 const Apartment = require('../src/models/Apartment');
 const Room = require('../src/models/Room');
 const OtaRelease = require('../src/models/OtaRelease');
+const OtaRollbackTarget = require('../src/models/OtaRollbackTarget');
+const OtaAlert = require('../src/models/OtaAlert');
 const OtaPendingTrigger = require('../src/models/OtaPendingTrigger');
+const { reconcileOtaStorage } = require('../src/services/otaReconciliation');
 const { context, roomEspConnections } = require('../src/mqtt/context');
 const { handleMessage } = require('../src/mqtt/messageRouter');
 const { SUBSCRIPTIONS } = require('../src/mqtt/topics');
@@ -620,7 +623,8 @@ async function main() {
     jsonOverrides: { size: tooBigImage.length }
   });
   response = await uploadFiles(tooBigRelease.files, adminToken);
-  record('upload above 520,192 bytes is rejected', response.statusCode === 400);
+  record('upload of 520,196 bytes is rejected',
+    response.statusCode === 400 && response.body.code === 'OTA_IMAGE_TOO_LARGE');
 
   const sizeMismatchRelease = makeRelease({
     version: { major: 2, minor: 0, patch: 5 },
@@ -709,8 +713,8 @@ async function main() {
     keyIdOverride: 0x11223344
   });
   response = await uploadFiles(wrongKeyRelease.files, adminToken);
-  record('upload whose key_id differs from configured public key is rejected',
-    response.statusCode === 400 && response.body.code === 'OTA_SIGNATURE_INVALID');
+  record('upload whose key_id differs from configured environment key is rejected',
+    response.statusCode === 400 && response.body.code === 'OTA_KEY_ID_MISMATCH');
 
   // Numeric key_id and numeric slot accepted, unknown fields ignored.
   const numericRelease = makeRelease({
@@ -800,11 +804,11 @@ async function main() {
   const equalVersionStatus = await request(
     PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomA._id}`, null, adminToken
   );
-  record('board already running the selected version is answered with silence and no session',
-    published.length === 0
-      && equalVersionStatus.body.data.sessions.length === 0
-      && equalVersionStatus.body.data.observations[0].lastSkip
-      && equalVersionStatus.body.data.observations[0].lastSkip.reason === 'already-at-version');
+  const equalManifest = publishedFor(boardTopic(roomA.esp_id, 'ota/res/manifest'));
+  record('board already running the selected version is still served the manifest',
+    equalManifest.length === 1
+      && equalManifest[0].payload.equals(releaseA.manifest)
+      && equalVersionStatus.body.data.sessions.length === 1);
 
   clearPublished();
   await inject(
@@ -814,11 +818,11 @@ async function main() {
   const downgradeStatus = await request(
     PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomA._id}`, null, adminToken
   );
-  record('board running a newer version is not served an older release without allow-downgrade',
-    published.length === 0
-      && downgradeStatus.body.data.sessions.length === 0
-      && downgradeStatus.body.data.observations[0].lastSkip
-      && downgradeStatus.body.data.observations[0].lastSkip.reason === 'downgrade-not-allowed');
+  const downgradeManifest = publishedFor(boardTopic(roomA.esp_id, 'ota/res/manifest'));
+  record('board running a newer version is still served the latest release regardless of downgrade flag',
+    downgradeManifest.length === 1
+      && downgradeManifest[0].payload.equals(releaseA.manifest)
+      && downgradeStatus.body.data.sessions.length === 1);
 
   clearPublished();
   await inject(
@@ -855,8 +859,10 @@ async function main() {
     boardTopic(roomA.esp_id, 'ota/req'),
     makeManifestFrame({ slot: 1, hwRev: 1, versionPacked: 0x02000005 })
   );
-  record('slot B downgrade refusal also answers with silence',
-    publishedFor(boardTopic(roomA.esp_id, 'ota/res/manifest')).length === 0);
+  const slotBNewerManifest = publishedFor(boardTopic(roomA.esp_id, 'ota/res/manifest'));
+  record('slot B newer-version board is still served the slot B manifest',
+    slotBNewerManifest.length === 1
+      && slotBNewerManifest[0].payload.equals(releaseB.manifest));
 
   // Custom persisted board id and legacy alias.
   clearPublished();
@@ -1134,60 +1140,83 @@ async function main() {
   clearPublished();
   await otaService.resetOtaState();
   context.client.publish = originalFakePublish;
-  // Offline room stores one pending trigger; diag replays check once.
+  // Presence is a signal, not a gate: trigger publishes immediately even for
+  // an offline room; pending state is armed only after the request window.
+  process.env.OTA_TRIGGER_REQUEST_WINDOW_MS = '80';
   clearPublished();
   roomEspConnections.clear();
   response = await request(PORT, 'POST', '/admin/dashboard/ota/trigger', {
     roomIds: [roomB._id.toString(), roomA._id.toString(), '64b000000000000000000099']
   }, adminToken);
   const batchResults = response.body.data.results;
-  const pendingResultB = batchResults.find((entry) => entry.roomId === roomB._id.toString());
+  const triggerResultB = batchResults.find((entry) => entry.roomId === roomB._id.toString());
   const checkTopicB = boardTopic(roomB.esp_id, 'ota/check');
-  record('offline room trigger stores a pending trigger without publishing check',
+  record('offline room trigger still publishes ota/check immediately',
     response.statusCode === 200
-      && pendingResultB
-      && pendingResultB.status === 'pending'
-      && pendingResultB.published === false
-      && publishedFor(checkTopicB).length === 0
+      && triggerResultB
+      && triggerResultB.status === 'triggered'
+      && triggerResultB.published === true
+      && triggerResultB.online === false
+      && Boolean(triggerResultB.awaitingUntil)
+      && publishedFor(checkTopicB).length === 1
+      && publishedFor(checkTopicB)[0].options.qos === 1
+      && publishedFor(checkTopicB)[0].options.retain === false
       && batchResults.some((entry) => entry.roomId === '64b000000000000000000099' && entry.status === 'not_found'));
 
   statusResponse = await request(
     PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomB._id}`, null, adminToken
   );
+  record('trigger awaits the request window before arming pending state',
+    statusResponse.statusCode === 200
+      && statusResponse.body.data.pendingTriggers.length === 0
+      && statusResponse.body.data.recentTriggers.length === 1
+      && statusResponse.body.data.recentTriggers[0].phase === 'awaiting_request'
+      && Boolean(statusResponse.body.data.recentTriggers[0].awaitingUntil));
+
+  await sleep(120);
+  statusResponse = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomB._id}`, null, adminToken
+  );
   const storedPendingB = await OtaPendingTrigger.findOne({ roomId: String(roomB._id) }).lean();
-  record('status shows pending offline trigger persisted with an expiry',
+  record('status shows pending trigger armed after request window and persisted with an expiry',
     statusResponse.statusCode === 200
       && statusResponse.body.data.pendingTriggers.length === 1
-      && statusResponse.body.data.pendingTriggers[0].triggerId === pendingResultB.triggerId
+      && statusResponse.body.data.pendingTriggers[0].triggerId === triggerResultB.triggerId
       && statusResponse.body.data.pendingTriggers[0].expiresAt
       && storedPendingB
-      && storedPendingB.triggerId === pendingResultB.triggerId
+      && storedPendingB.triggerId === triggerResultB.triggerId
       && storedPendingB.expiresAt.getTime() > Date.now());
 
   await otaService.reloadOtaState();
   statusResponse = await request(
     PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomB._id}`, null, adminToken
   );
-  record('pending offline trigger survives a runtime state reload',
+  record('pending trigger survives a runtime state reload',
     statusResponse.statusCode === 200
       && statusResponse.body.data.pendingTriggers.length === 1
-      && statusResponse.body.data.pendingTriggers[0].triggerId === pendingResultB.triggerId);
+      && statusResponse.body.data.pendingTriggers[0].triggerId === triggerResultB.triggerId);
 
   clearPublished();
+  process.env.OTA_TRIGGER_REQUEST_WINDOW_MS = '5000';
   const diagB = { fw: '2.0.2', slot: 'A', hw: 1, ota: 'idle', reset: 'poweron', uptime: 12, rssi: -50 };
+  await otaService.recordBoardAuthentication({ roomId: String(roomB._id), boardId: roomB.esp_id });
   await inject(boardTopic(roomB.esp_id, 'diag'), JSON.stringify(diagB));
   const replayed = publishedFor(checkTopicB);
-  record('diag after authentication replays the pending check exactly once',
+  statusResponse = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomB._id}`, null, adminToken
+  );
+  record('dead session: first diag after auth replays pending check once and consumes pending',
     replayed.length === 1
       && replayed[0].options.qos === 1
-      && replayed[0].options.retain === false);
+      && replayed[0].options.retain === false
+      && statusResponse.body.data.pendingTriggers.length === 0);
 
   clearPublished();
   await inject(boardTopic(roomB.esp_id, 'diag'), JSON.stringify(diagB));
   statusResponse = await request(
     PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomB._id}`, null, adminToken
   );
-  record('second diag does not replay an already consumed pending trigger',
+  record('second diag in the same auth epoch does not replay the trigger',
     publishedFor(checkTopicB).length === 0
       && statusResponse.body.data.pendingTriggers.length === 0
       && statusResponse.body.data.observations[0].lastDiag.fw === '2.0.2'
@@ -1195,20 +1224,28 @@ async function main() {
 
   // Duplicate trigger for pending offline room within cooldown is reused.
   clearPublished();
+  process.env.OTA_TRIGGER_REQUEST_WINDOW_MS = '80';
+  await otaService.resetOtaState();
   roomEspConnections.clear();
   response = await request(PORT, 'POST', '/admin/dashboard/ota/trigger', {
     roomId: roomC._id.toString()
   }, adminToken);
   const pendingC = response.body.data.results[0];
+  await sleep(120);
+  statusResponse = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomC._id}`, null, adminToken
+  );
   response = await request(PORT, 'POST', '/admin/dashboard/ota/trigger', {
     roomId: roomC._id.toString()
   }, adminToken);
-  record('duplicate offline trigger returns the existing pending trigger',
-    pendingC.status === 'pending'
+  record('duplicate offline trigger returns the existing trigger and keeps one pending per room',
+    statusResponse.body.data.pendingTriggers.length === 1
       && response.body.data.results[0].status === 'reused'
-      && response.body.data.results[0].triggerId === pendingC.triggerId);
+      && response.body.data.results[0].triggerId === pendingC.triggerId
+      && (await OtaPendingTrigger.countDocuments({ roomId: String(roomC._id) })) === 1);
 
   // Pending triggers expire and are not replayed after their TTL.
+  process.env.OTA_TRIGGER_REQUEST_WINDOW_MS = '30';
   process.env.OTA_PENDING_TRIGGER_TTL_MS = '60';
   await otaService.resetOtaState();
   roomEspConnections.clear();
@@ -1216,8 +1253,13 @@ async function main() {
   response = await request(PORT, 'POST', '/admin/dashboard/ota/trigger', {
     roomId: roomC._id.toString()
   }, adminToken);
-  const expiringPendingC = response.body.data.results[0];
-  await sleep(140);
+  const expiringTriggerC = response.body.data.results[0];
+  await sleep(50);
+  statusResponse = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomC._id}`, null, adminToken
+  );
+  const expiringPendingC = statusResponse.body.data.pendingTriggers[0];
+  await sleep(90);
   clearPublished();
   await inject(boardTopic(roomC.esp_id, 'diag'), JSON.stringify({
     fw: '2.0.2', slot: 'A', hw: 1, ota: 'idle'
@@ -1226,12 +1268,14 @@ async function main() {
     PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomC._id}`, null, adminToken
   );
   record('expired pending trigger is pruned and not replayed on diag',
-    expiringPendingC.status === 'pending'
+    expiringTriggerC.status === 'triggered'
+      && expiringPendingC
       && expiringPendingC.expiresAt
       && publishedFor(boardTopic(roomC.esp_id, 'ota/check')).length === 0
       && statusResponse.body.data.pendingTriggers.length === 0
       && (await OtaPendingTrigger.countDocuments({ roomId: String(roomC._id) })) === 0);
   delete process.env.OTA_PENDING_TRIGGER_TTL_MS;
+  delete process.env.OTA_TRIGGER_REQUEST_WINDOW_MS;
   await otaService.resetOtaState();
   roomEspConnections.clear();
 
@@ -1599,6 +1643,7 @@ async function main() {
       && pageResult.body.code === 'OTA_METADATA_INVALID'
       && Object.values(invalidPageTemp.paths).every((filePath) => !fs.existsSync(filePath)));
 
+  process.env.OTA_TRIGGER_REQUEST_WINDOW_MS = '40';
   pageResult = await callOtaPage({
     method: 'POST',
     fields: { action: 'trigger', roomIds: `${roomD._id}, ${roomC._id}` }
@@ -1608,9 +1653,10 @@ async function main() {
     pageResult.statusCode === 200
       && Array.isArray(pageTriggerResults)
       && pageTriggerResults.length === 2
-      && pageTriggerResults.every((entry) => entry.status === 'pending'),
+      && pageTriggerResults.every((entry) => entry.status === 'triggered' && entry.published === true),
     `status=${pageResult.statusCode} body=${JSON.stringify(pageResult.body).slice(0, 240)}`);
 
+  await sleep(70);
   pageResult = await callOtaPage({
     method: 'GET',
     query: { action: 'status', roomId: String(roomD._id) }
@@ -1621,6 +1667,7 @@ async function main() {
       && pageResult.body.data.pendingTriggers.length === 1
       && pageResult.body.data.pendingTriggers[0].roomId === String(roomD._id)
       && pageResult.body.data.pendingTriggers[0].requestedBy === String(admin._id));
+  delete process.env.OTA_TRIGGER_REQUEST_WINDOW_MS;
   await otaService.resetOtaState();
 
   pageResult = await callOtaPage({ method: 'POST', fields: { action: 'list' } }, adminSession);
@@ -1690,10 +1737,295 @@ async function main() {
     customTopics.has(`home-automation/esp/${roomB.esp_id}/ota/req`)
       && !customTopics.has(`home-automation/esp/esp_${roomB._id}/ota/req`));
 
+  // ── 11. Exact image-size limits (520,192 accepted / 520,196 rejected) ────
+  await otaService.resetOtaState();
+  const maxImage = makeImage(protocol.MAX_IMAGE_SIZE, 60);
+  const maxRelease = makeRelease({
+    baseName: 'fw-max',
+    slot: 'A',
+    version: { major: 2, minor: 0, patch: 60 },
+    image: maxImage,
+    keyPair
+  });
+  response = await uploadFiles(maxRelease.files, adminToken);
+  const maxReleaseId = response.body.data && response.body.data.id;
+  record('upload of exactly 520,192 bytes is accepted',
+    response.statusCode === 201 && response.body.data.size === 520192,
+    `status=${response.statusCode}`);
+  if (maxReleaseId) {
+    clearPublished();
+    await inject(
+      boardTopic(roomA.esp_id, 'ota/req'),
+      makeManifestFrame({ slot: 0, hwRev: 1, versionPacked: 0x02000002 })
+    );
+    const maxManifest = publishedFor(boardTopic(roomA.esp_id, 'ota/res/manifest'));
+    const finalOffset = 520192 - 1024;
+    clearPublished();
+    await inject(
+      boardTopic(roomA.esp_id, 'ota/req'),
+      makeChunkFrame({ slot: 0, hwRev: 1, offset: finalOffset, maxLen: 1024 })
+    );
+    const finalChunkPublishes = publishedFor(boardTopic(roomA.esp_id, 'ota/res/chunk'));
+    const finalChunk = finalChunkPublishes[0]
+      ? protocol.parseChunkPayload(finalChunkPublishes[0].payload)
+      : { valid: false };
+    record('520,192-byte image full final 1,024-byte chunk is served',
+      maxManifest.length === 1
+        && maxManifest[0].payload.equals(maxRelease.manifest)
+        && finalChunkPublishes.length === 1
+        && finalChunkPublishes[0].payload.length === 1028
+        && finalChunk.valid
+        && finalChunk.offset === finalOffset
+        && finalChunk.data.length === 1024
+        && finalChunk.data.equals(maxImage.subarray(finalOffset)));
+    response = await request(PORT, 'DELETE', `/admin/dashboard/ota/releases/${maxReleaseId}`, null, adminToken);
+    record('max-size release delete succeeds', response.statusCode === 200);
+  }
+
+  // ── 12. Retention, rollback target, replacement manifest, key id ─────────
+  await otaService.resetOtaState();
+  const retained = [];
+  for (let patch = 1; patch <= 4; patch += 1) {
+    const release = makeRelease({
+      baseName: `fw-ret-${patch}`,
+      slot: 'A',
+      version: { major: 5, minor: 0, patch },
+      image: makeImage(512 + patch * 4, 70 + patch),
+      keyPair
+    });
+    response = await uploadFiles(release.files, adminToken);
+    const stored = response.body.data && response.body.data.id
+      ? await OtaRelease.findById(response.body.data.id).lean()
+      : null;
+    retained.push({
+      release,
+      id: response.body.data && response.body.data.id,
+      data: response.body.data,
+      storageKey: stored ? stored.storage_key : null
+    });
+  }
+  const [ret1, ret2, ret3, ret4] = retained;
+  const ret1StillExists = ret1.id ? await OtaRelease.findById(ret1.id).lean() : null;
+  const slotAReleases = await OtaRelease.find({ hw_rev: 1, slot: 0 }).lean();
+  record('retention keeps only the newest 3 releases per (hw_rev, slot)',
+    retained.every((entry) => entry.data && entry.data.id && entry.storageKey)
+      && slotAReleases.length === 3
+      && !slotAReleases.some((release) => String(release._id) === ret1.id)
+      && slotAReleases.some((release) => String(release._id) === ret2.id)
+      && slotAReleases.some((release) => String(release._id) === ret3.id)
+      && slotAReleases.some((release) => String(release._id) === ret4.id)
+      && !ret1StillExists
+      && !fs.existsSync(path.join(OTA_DIR, ret1.storageKey)),
+    `count=${slotAReleases.length}`);
+
+  record('release JSON exposes the effective environment key id and match state',
+    ret4.data
+      && ret4.data.environment_key_id === keyPair.keyIdHex
+      && ret4.data.environment_key_configured === true
+      && ret4.data.matches_environment_key === true
+      && ret4.data.allow_downgrade === false,
+    JSON.stringify(ret4.data || {}).slice(0, 200));
+
+  response = await request(
+    PORT,
+    'PUT',
+    `/admin/dashboard/ota/rollback-targets/${roomA._id}`,
+    { releaseId: ret3.id },
+    adminToken
+  );
+  record('rollback target requires a signed allow_downgrade manifest',
+    response.statusCode === 409 && response.body.code === 'OTA_DOWNGRADE_SIGNATURE_REQUIRED');
+
+  const replacementManifest = buildManifestBuffer({
+    hwRev: 1,
+    flags: protocol.MANIFEST_FLAG_ALLOW_DOWNGRADE,
+    versionPacked: ret3.release.versionPacked,
+    image: ret3.release.image,
+    keyId: keyPair.keyId,
+    privateKey: keyPair.privateKey
+  });
+  const badReplacement = buildManifestBuffer({
+    hwRev: 1,
+    flags: 0,
+    versionPacked: ret3.release.versionPacked,
+    image: ret3.release.image,
+    keyId: keyPair.keyId,
+    privateKey: keyPair.privateKey
+  });
+  const badReplacementUpload = buildMultipart([
+    { field: 'manifest', originalname: 'fw-ret-3.manifest', buffer: badReplacement }
+  ]);
+  response = await rawRequest(
+    'POST',
+    `/admin/dashboard/ota/releases/${ret3.id}/manifest`,
+    badReplacementUpload.buffer,
+    adminToken,
+    badReplacementUpload.headers
+  );
+  record('replacement manifest without signed allow_downgrade is rejected',
+    response.statusCode === 400 && response.body.code === 'OTA_DOWNGRADE_FLAG_REQUIRED');
+
+  const pageReplacementTemp = writeUploadTempFiles([
+    { field: 'manifest', originalname: 'fw-ret-3.manifest', buffer: replacementManifest }
+  ]);
+  pageResult = await callOtaPage({
+    method: 'POST',
+    fields: { action: 'replace-manifest', id: ret3.id },
+    files: pageReplacementTemp.rawFiles
+  }, adminSession);
+  fs.rmSync(pageReplacementTemp.dir, { recursive: true, force: true });
+  record('AdminJS OTA page replaces a manifest with a signed allow_downgrade one',
+    pageResult.statusCode === 200
+      && pageResult.body.data.allow_downgrade === true
+      && Boolean(pageResult.body.data.manifest_replaced_at)
+      && pageResult.body.data.environment_key_id === keyPair.keyIdHex
+      && pageResult.body.data.matches_environment_key === true,
+    `status=${pageResult.statusCode} body=${JSON.stringify(pageResult.body).slice(0, 200)}`);
+
+  pageResult = await callOtaPage({
+    method: 'POST',
+    fields: { action: 'set-rollback-target', roomId: String(roomA._id), releaseId: ret3.id }
+  }, adminSession);
+  record('AdminJS OTA page pins a retained rollback target',
+    pageResult.statusCode === 200
+      && pageResult.body.data.release.id === ret3.id
+      && pageResult.body.data.release.allow_downgrade === true);
+
+  clearPublished();
+  await otaService.resetOtaState();
+  await inject(
+    boardTopic(roomA.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 0, hwRev: 1, versionPacked: protocol.packVersion(9, 9, 9) })
+  );
+  const pinnedManifest = publishedFor(boardTopic(roomA.esp_id, 'ota/res/manifest'));
+  record('pinned rollback target is served per room with the replacement signed manifest',
+    pinnedManifest.length === 1
+      && pinnedManifest[0].payload.equals(replacementManifest)
+      && protocol.parseManifest(pinnedManifest[0].payload).allowDowngrade === true);
+
+  pageResult = await callOtaPage({
+    method: 'POST',
+    fields: { action: 'clear-rollback-target', roomId: String(roomA._id) }
+  }, adminSession);
+  record('AdminJS OTA page clears the rollback target',
+    pageResult.statusCode === 200 && pageResult.body.data.cleared === true);
+
+  clearPublished();
+  await inject(
+    boardTopic(roomA.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 0, hwRev: 1, versionPacked: 0x02000002 })
+  );
+  const latestManifest = publishedFor(boardTopic(roomA.esp_id, 'ota/res/manifest'));
+  record('clearing the rollback target restores the newest release selection',
+    latestManifest.length === 1 && latestManifest[0].payload.equals(ret4.release.manifest));
+
+  const otherKeyPair = makeKeyPair();
+  process.env.OTA_MANIFEST_PUBLIC_KEY = otherKeyPair.pem;
+  response = await request(PORT, 'GET', `/admin/dashboard/ota/releases/${ret4.id}`, null, adminToken);
+  record('release detail shows environment key id beside the release key id',
+    response.statusCode === 200
+      && response.body.data.environment_key_id === otherKeyPair.keyIdHex
+      && response.body.data.key_id === keyPair.keyIdHex
+      && response.body.data.matches_environment_key === false);
+  process.env.OTA_MANIFEST_PUBLIC_KEY = keyPair.pem;
+
+  // ── 13. Board refusal versus dead session ────────────────────────────────
+  process.env.OTA_TRIGGER_REQUEST_WINDOW_MS = '40';
+  process.env.OTA_TRIGGER_COOLDOWN_MS = '10';
+  await otaService.resetOtaState();
+  roomEspConnections.clear();
+  clearPublished();
+  response = await request(PORT, 'POST', '/admin/dashboard/ota/trigger', {
+    roomId: roomD._id.toString()
+  }, adminToken);
+  const refusalTrigger = response.body.data.results[0];
+  const checkTopicD2 = boardTopic(roomD.esp_id, 'ota/check');
+  await otaService.recordBoardAuthentication({ roomId: String(roomD._id), boardId: roomD.esp_id });
+  clearPublished();
+  await inject(
+    boardTopic(roomD.esp_id, 'ota/req'),
+    makeManifestFrame({ slot: 1, hwRev: 1, versionPacked: 0x02000002 })
+  );
+  const refusalManifest = publishedFor(boardTopic(roomD.esp_id, 'ota/res/manifest'));
+  await inject(boardTopic(roomD.esp_id, 'diag'), JSON.stringify({
+    fw: '1.0.0', slot: 'A', hw: 1, ota: 'idle'
+  }));
+  statusResponse = await request(
+    PORT, 'GET', `/admin/dashboard/ota/status?roomId=${roomD._id}`, null, adminToken
+  );
+  const refusalObservation = statusResponse.body.data.observations[0] || {};
+  record('board that requested manifest but no chunks is classified as a refusal, not replayed',
+    refusalTrigger.status === 'triggered'
+      && refusalManifest.length === 1
+      && publishedFor(checkTopicD2).length === 0
+      && refusalObservation.lastRefusal
+      && refusalObservation.lastRefusal.classification === 'board_refusal_suspected'
+      && refusalObservation.lastRefusal.triggerId === refusalTrigger.triggerId
+      && statusResponse.body.data.recentTriggers[0].phase === 'refused');
+
+  clearPublished();
+  await inject(boardTopic(roomD.esp_id, 'diag'), JSON.stringify({
+    fw: '1.0.0', slot: 'A', hw: 1, ota: 'idle'
+  }));
+  record('refusal is not replayed again in the same auth epoch',
+    publishedFor(checkTopicD2).length === 0);
+
+  await otaService.recordBoardAuthentication({ roomId: String(roomD._id), boardId: roomD.esp_id });
+  clearPublished();
+  await inject(boardTopic(roomD.esp_id, 'diag'), JSON.stringify({
+    fw: '1.0.0', slot: 'A', hw: 1, ota: 'idle'
+  }));
+  const newAuthReplay = publishedFor(checkTopicD2);
+  record('dead session/pending trigger returns exactly once on new authentication',
+    newAuthReplay.length === 1 && newAuthReplay[0].options.qos === 1);
+  delete process.env.OTA_TRIGGER_REQUEST_WINDOW_MS;
+  delete process.env.OTA_TRIGGER_COOLDOWN_MS;
+
+  // ── 14. Backup mismatch accessibility and visible alert ──────────────────
+  await otaService.resetOtaState();
+  let reconcileResult = await reconcileOtaStorage({ notify: false });
+  record('consistent OTA storage reconciles cleanly',
+    reconcileResult.ok === true && reconcileResult.mismatches.length === 0);
+
+  const ret2Doc = await OtaRelease.findById(ret2.id).lean();
+  const ret2ImagePath = path.join(OTA_DIR, ret2Doc.storage_key, 'image.bin');
+  const ret2ImageBackup = fs.readFileSync(ret2ImagePath);
+  fs.unlinkSync(ret2ImagePath);
+  reconcileResult = await reconcileOtaStorage({ notify: false });
+  statusResponse = await request(PORT, 'GET', '/admin/dashboard/ota/status', null, adminToken);
+  const activeAlerts = statusResponse.body.data.alerts || [];
+  record('missing release image is surfaced as a visible status alert',
+    reconcileResult.ok === false
+      && reconcileResult.mismatches.some((item) => item.kind === 'release_image_missing')
+      && activeAlerts.length === 1
+      && activeAlerts[0].key === 'ota-storage-mismatch'
+      && activeAlerts[0].active === true
+      && /mismatch/i.test(activeAlerts[0].message)
+      && (await OtaAlert.countDocuments({ key: 'ota-storage-mismatch', active: true })) === 1,
+    `alerts=${JSON.stringify(activeAlerts).slice(0, 200)}`);
+
+  const orphanDir = path.join(OTA_DIR, 'orphan-release-files');
+  fs.mkdirSync(orphanDir, { recursive: true });
+  reconcileResult = await reconcileOtaStorage({ notify: false });
+  record('orphan release files on the volume are also reported',
+    reconcileResult.mismatches.some((item) => item.kind === 'orphan_release_files')
+      && reconcileResult.mismatches.some((item) => item.kind === 'release_image_missing'));
+  fs.rmSync(orphanDir, { recursive: true, force: true });
+
+  fs.writeFileSync(ret2ImagePath, ret2ImageBackup);
+  reconcileResult = await reconcileOtaStorage({ notify: false });
+  statusResponse = await request(PORT, 'GET', '/admin/dashboard/ota/status', null, adminToken);
+  record('restoring the missing release file clears the visible alert',
+    reconcileResult.ok === true
+      && (statusResponse.body.data.alerts || []).length === 0
+      && (await OtaAlert.countDocuments({ key: 'ota-storage-mismatch', active: true })) === 0);
+
   // Cleanup created rooms/users/apartment.
   await Room.deleteMany({ _id: { $in: [roomA._id, roomB._id, roomC._id, roomD._id] } });
   await Apartment.deleteOne({ _id: apartment._id });
   await User.deleteMany({ _id: { $in: [admin._id, customer._id] } });
+  await OtaRollbackTarget.deleteMany({});
+  await OtaAlert.deleteMany({});
   await OtaRelease.deleteMany({});
 }
 

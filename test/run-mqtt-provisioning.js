@@ -1,12 +1,18 @@
 /**
- * Real-broker test for per-board MQTT credentials.
+ * Real-broker MQTT provisioning, ACL, shared-account guard and TLS policy suite.
  *
- * Starts a throwaway eclipse-mosquitto:2.0.18 container with dynamic security,
- * bootstraps the shared account, provisions two board identities, and verifies
- * the ACL boundaries and password rotation.
+ * Starts an ephemeral Mosquitto broker (native `mosquitto` when installed, or
+ * Docker fallback) with dynamic security and the M5 cipher policy. It FAILS
+ * when neither a native broker/plugin nor Docker is available; it never prints
+ * SKIP and exits 0.
  *
- * Docker is required. If it is unavailable the test prints SKIP and exits 0 so
- * the normal test suite can still run on hosts without Docker.
+ * Covers:
+ *   - per-board provisioning, explicit ACL boundaries, OTA topic isolation
+ *   - rotation invalidation and deterministic deprovision
+ *   - API least-privilege identity (contech-api / api-server) boundaries
+ *   - shared-account guard refusal (403), persisted counter and dashboard read
+ *   - fail-closed room creation (503, failed room, no credentials, no residue)
+ *   - broker TLS 1.2 AEAD/ECDHE-only cipher policy
  *
  * Usage: node test/run-mqtt-provisioning.js
  */
@@ -14,20 +20,20 @@
 'use strict';
 
 const fs = require('fs');
-const net = require('net');
-const os = require('os');
-const path = require('path');
-const { execFileSync } = require('child_process');
-const mqtt = require('mqtt');
+const { spawnSync } = require('child_process');
 
-const CONTAINER = `contech-dynsec-test-${process.pid}`;
-const HOST_PORT = 1896;
+const { startBroker, connectClient, expectConnectRefused } = require('./lib/broker');
+
+const HTTP_PORT = 5102;
 const ADMIN_USER = 'dynadmin';
 const ADMIN_PASSWORD = 'DynAdminPass123!';
 const SHARED_USER = 'shareduser';
 const SHARED_PASSWORD = 'SharedPass123!';
+const API_USER = 'contech-api';
+const API_PASSWORD = 'ApiServerPass123!';
 const ROOM_ONE = '64b000000000000000000001';
 const ROOM_TWO = '64b000000000000000000002';
+const ORIGINAL_ADMIN_PASSWORD = ADMIN_PASSWORD;
 
 let passed = 0;
 let failed = 0;
@@ -39,77 +45,8 @@ function record(name, ok, detail = '') {
   results.push(`${ok ? '✅' : '❌'} [${name}] ${detail}`.trim());
 }
 
-function docker(args, options = {}) {
-  return execFileSync('docker', args, { encoding: 'utf8', stdio: 'pipe', ...options });
-}
-
-function dockerAvailable() {
-  try {
-    docker(['info']);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function waitForPort(port, timeoutMs = 15000) {
-  const deadline = Date.now() + timeoutMs;
-  return new Promise((resolve, reject) => {
-    const attempt = () => {
-      const socket = net.connect(port, '127.0.0.1');
-      socket.once('connect', () => {
-        socket.destroy();
-        resolve();
-      });
-      socket.once('error', () => {
-        socket.destroy();
-        if (Date.now() > deadline) reject(new Error(`Timed out waiting for port ${port}`));
-        else setTimeout(attempt, 200);
-      });
-    };
-    attempt();
-  });
-}
-
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function connectClient(username, password, clientId) {
-  return new Promise((resolve, reject) => {
-    const client = mqtt.connect(`mqtt://127.0.0.1:${HOST_PORT}`, {
-      username,
-      password,
-      clientId,
-      clean: true,
-      reconnectPeriod: 0,
-      connectTimeout: 3000
-    });
-    const timer = setTimeout(() => {
-      client.end(true);
-      reject(new Error('MQTT connect timeout'));
-    }, 4000);
-
-    client.once('connect', () => {
-      clearTimeout(timer);
-      resolve(client);
-    });
-    client.once('error', (error) => {
-      clearTimeout(timer);
-      client.end(true);
-      reject(error);
-    });
-  });
-}
-
-async function expectConnectFailure(username, password, clientId) {
-  try {
-    const client = await connectClient(username, password, clientId);
-    client.end(true);
-    return false;
-  } catch {
-    return true;
-  }
 }
 
 function subscribe(client, topic) {
@@ -162,77 +99,67 @@ async function expectNoMessage(client, topic, trigger, waitMs = 500) {
   return received === false;
 }
 
+function byId(id) {
+  return `home-automation/esp/${id}`;
+}
+
+function summary() {
+  console.log(results.join('\n'));
+  console.log(`\n${passed} passed, ${failed} failed`);
+}
+
 async function main() {
-  if (!dockerAvailable()) {
-    console.log('SKIP: Docker is not available; real-broker provisioning test not run.');
-    return;
-  }
+  const broker = await startBroker({ adminUsername: ADMIN_USER, adminPassword: ADMIN_PASSWORD });
+  const clients = [];
+  let server = null;
+  let stopServer = null;
 
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'contech-dynsec-test-'));
-  const configDir = path.join(tempRoot, 'config');
-  const dataDir = path.join(tempRoot, 'data');
-  fs.mkdirSync(configDir, { recursive: true });
-  fs.mkdirSync(dataDir, { recursive: true });
-
-  const config = [
-    'persistence false',
-    'allow_anonymous false',
-    'password_file /mosquitto/config/passwd',
-    'listener 1883 0.0.0.0',
-    'plugin /usr/lib/mosquitto_dynamic_security.so',
-    'plugin_opt_config_file /mosquitto/data/dynamic-security.json',
-    'log_dest stdout',
-    'log_type error',
-    'log_type warning',
-    ''
-  ].join('\n');
-  fs.writeFileSync(path.join(configDir, 'mosquitto.conf'), config, { mode: 0o644 });
+  const track = (client) => {
+    clients.push(client);
+    return client;
+  };
 
   try {
-    docker([
-      'run', '--rm',
-      '-v', `${configDir}:/mosquitto/config`,
-      'eclipse-mosquitto:2.0.18',
-      'mosquitto_passwd', '-b', '-c', '/mosquitto/config/passwd', SHARED_USER, SHARED_PASSWORD
-    ]);
-    docker([
-      'run', '--rm',
-      '-v', `${dataDir}:/mosquitto/data`,
-      'eclipse-mosquitto:2.0.18',
-      'mosquitto_ctrl', 'dynsec', 'init',
-      '/mosquitto/data/dynamic-security.json', ADMIN_USER, ADMIN_PASSWORD
-    ]);
-
-    docker([
-      'run', '-d', '--name', CONTAINER,
-      '-p', `127.0.0.1:${HOST_PORT}:1883`,
-      '-v', `${configDir}:/mosquitto/config`,
-      '-v', `${dataDir}:/mosquitto/data`,
-      'eclipse-mosquitto:2.0.18',
-      'mosquitto', '-c', '/mosquitto/config/mosquitto.conf'
-    ]);
-
-    await waitForPort(HOST_PORT);
-
-    process.env.MQTT_DYN_SEC_ADMIN_BROKER_URL = `mqtt://127.0.0.1:${HOST_PORT}`;
+    // ── Environment for the real provisioning service ─────────────────────
+    process.env.MQTT_DYN_SEC_ADMIN_BROKER_URL = broker.tlsUrl;
+    process.env.MQTT_DYN_SEC_ADMIN_CA_FILE = broker.caFile;
     process.env.MQTT_DYN_SEC_ADMIN_USERNAME = ADMIN_USER;
     process.env.MQTT_DYN_SEC_ADMIN_PASSWORD = ADMIN_PASSWORD;
+    process.env.MQTT_BROKER_URL = broker.plainUrl;
+    process.env.MQTT_ENABLED = 'true';
+    process.env.MQTT_PER_BOARD_CREDENTIALS_ENABLED = 'true';
+    process.env.MQTT_DYN_SEC_ENABLED = 'true';
+    process.env.MQTT_PROVISIONING_TIMEOUT_MS = '4000';
     process.env.MQTT_USERNAME = SHARED_USER;
     process.env.MQTT_PASSWORD = SHARED_PASSWORD;
-    process.env.MQTT_PER_BOARD_CREDENTIALS_ENABLED = 'true';
-    process.env.MQTT_PROVISIONING_TIMEOUT_MS = '3000';
+    process.env.MQTT_SHARED_USERNAME = SHARED_USER;
+    delete process.env.MQTT_API_USERNAME;
+    delete process.env.MQTT_API_PASSWORD;
+    process.env.MONGODB_URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27019/contech_mqtt_provisioning_test';
+    process.env.JWT_SECRET = process.env.JWT_SECRET || 'mqtt_provisioning_test_secret';
+    process.env.NODE_ENV = 'test';
+    process.env.SCHEDULER_ENABLED = 'false';
+    process.env.ESP_RECONCILE_ENABLED = 'false';
 
     const provisioning = require('../src/services/mqttProvisioning');
 
+    // ── Shared account bootstrap ───────────────────────────────────────────
     await provisioning.ensureSharedAccount();
-    record('shared account bootstrapped', true);
+    record('shared dynsec account bootstrapped', true);
 
-    const shared = await connectClient(SHARED_USER, SHARED_PASSWORD, `shared-${process.pid}`);
+    const shared = track(await connectClient(broker.tlsUrl, {
+      caFile: broker.caFile,
+      username: SHARED_USER,
+      password: SHARED_PASSWORD,
+      clientId: `shared-${process.pid}`
+    }));
+
     await subscribe(shared, 'home-automation/test/shared');
     const sharedMessage = nextMessage(shared, 'home-automation/test/shared');
     await publish(shared, 'home-automation/test/shared', 'shared-ok');
-    record('shared account can publish and receive', (await sharedMessage) === 'shared-ok');
+    record('shared account can publish and receive (transition path)', (await sharedMessage) === 'shared-ok');
 
+    // ── Provision two boards ───────────────────────────────────────────────
     const boardOne = {
       roomId: ROOM_ONE,
       espId: `esp_${ROOM_ONE}`,
@@ -251,32 +178,49 @@ async function main() {
 
     await provisioning.provisionBoard(boardOne);
     await provisioning.provisionBoard(boardTwo);
-    record('two board clients provisioned', true);
+    record('two board clients provisioned and read-back verified', true);
 
-    const clientOne = await connectClient(boardOne.username, boardOne.password, `board-one-${process.pid}`);
-    const clientTwo = await connectClient(boardTwo.username, boardTwo.password, `board-two-${process.pid}`);
+    const clientOne = track(await connectClient(broker.tlsUrl, {
+      caFile: broker.caFile,
+      username: boardOne.username,
+      password: boardOne.password,
+      clientId: `board-one-${process.pid}`
+    }));
+    track(await connectClient(broker.tlsUrl, {
+      caFile: broker.caFile,
+      username: boardTwo.username,
+      password: boardTwo.password,
+      clientId: `board-two-${process.pid}`
+    }));
 
-    const ownTopic = `home-automation/esp/${boardOne.espId}/auth/response`;
+    const ownTopic = `${byId(boardOne.espId)}/auth/response`;
     await subscribe(clientOne, ownTopic);
     await subscribe(shared, ownTopic);
     const ownMessage = nextMessage(clientOne, ownTopic);
     await publish(shared, ownTopic, 'own-ok');
     record('board can receive on its own esp topic', (await ownMessage) === 'own-ok');
 
-    const ownPublishTopic = `home-automation/esp/${boardOne.espId}/auth`;
+    const ownPublishTopic = `${byId(boardOne.espId)}/auth`;
     await subscribe(shared, ownPublishTopic);
     const ownPublish = nextMessage(shared, ownPublishTopic);
     await publish(clientOne, ownPublishTopic, 'board-publish-ok');
     record('board can publish on its own esp topic', (await ownPublish) === 'board-publish-ok');
 
-    const roomTopic = `home-automation/esp/room/${boardOne.roomId}/state-update`;
+    const roomTopic = `home-automation/esp/room/${boardOne.roomId}/cmd`;
     await subscribe(clientOne, roomTopic);
     await subscribe(shared, roomTopic);
     const roomMessage = nextMessage(clientOne, roomTopic);
     await publish(shared, roomTopic, 'room-ok');
     record('board can receive room command topics', (await roomMessage) === 'room-ok');
 
-    const otherPublishTopic = `home-automation/esp/${boardTwo.espId}/auth`;
+    const boardRoomPublishDenied = await expectNoMessage(
+      shared,
+      roomTopic,
+      () => publish(clientOne, roomTopic, 'board-must-not-command')
+    );
+    record('board cannot publish on the room command tree', boardRoomPublishDenied);
+
+    const otherPublishTopic = `${byId(boardTwo.espId)}/auth`;
     await subscribe(shared, otherPublishTopic);
     const otherPublishDenied = await expectNoMessage(
       shared,
@@ -285,12 +229,11 @@ async function main() {
     );
     record('board cannot publish on another board topic', otherPublishDenied);
 
-    const otherRoomTopic = `home-automation/esp/room/${boardTwo.roomId}/state-update`;
+    const otherRoomTopic = `home-automation/esp/room/${boardTwo.roomId}/cmd`;
     try {
       await subscribe(clientOne, otherRoomTopic);
     } catch {
-      // A denied SUBACK is also acceptable; the message check below covers the
-      // case where Mosquitto accepts the subscription but filters delivery.
+      // A denied SUBACK is also acceptable; the message check covers filtering.
     }
     const otherRoomDenied = await expectNoMessage(
       clientOne,
@@ -299,12 +242,12 @@ async function main() {
     );
     record('board cannot receive another room command topic', otherRoomDenied);
 
-    // OTA topic boundaries: inbound request/diag only, outbound check/res only.
-    const ownOtaReq = `home-automation/esp/${boardOne.espId}/ota/req`;
-    const ownDiag = `home-automation/esp/${boardOne.espId}/diag`;
-    const ownCheck = `home-automation/esp/${boardOne.espId}/ota/check`;
-    const ownManifest = `home-automation/esp/${boardOne.espId}/ota/res/manifest`;
-    const ownChunk = `home-automation/esp/${boardOne.espId}/ota/res/chunk`;
+    // ── OTA topic boundaries ───────────────────────────────────────────────
+    const ownOtaReq = `${byId(boardOne.espId)}/ota/req`;
+    const ownDiag = `${byId(boardOne.espId)}/diag`;
+    const ownCheck = `${byId(boardOne.espId)}/ota/check`;
+    const ownManifest = `${byId(boardOne.espId)}/ota/res/manifest`;
+    const ownChunk = `${byId(boardOne.espId)}/ota/res/chunk`;
     await subscribe(shared, ownOtaReq);
     await subscribe(shared, ownDiag);
     const otaReqMessage = nextMessage(shared, ownOtaReq);
@@ -328,8 +271,8 @@ async function main() {
         && (await manifestMessage).length > 0
         && (await chunkMessage).length > 0);
 
-    const otherOtaReq = `home-automation/esp/${boardTwo.espId}/ota/req`;
-    const otherCheck = `home-automation/esp/${boardTwo.espId}/ota/check`;
+    const otherOtaReq = `${byId(boardTwo.espId)}/ota/req`;
+    const otherCheck = `${byId(boardTwo.espId)}/ota/check`;
     await subscribe(shared, otherOtaReq);
     await subscribe(shared, otherCheck);
     const crossBoardOtaPublishDenied = await expectNoMessage(
@@ -376,45 +319,392 @@ async function main() {
     }
     record('board cannot subscribe to another board OTA topics', otherOtaSubscribeDenied);
 
+    // Flags off must refuse, never degrade to the shared account.
+    process.env.MQTT_PER_BOARD_CREDENTIALS_ENABLED = 'false';
+    let flagsOffError = null;
+    try {
+      await provisioning.provisionBoard({
+        roomId: '64b000000000000000000099',
+        espId: 'esp_64b000000000000000000099',
+        password: provisioning.generateMqttPassword()
+      });
+    } catch (error) {
+      flagsOffError = error;
+    }
+    process.env.MQTT_PER_BOARD_CREDENTIALS_ENABLED = 'true';
+    record('flags off refuses instead of returning shared credentials',
+      flagsOffError instanceof provisioning.ProvisioningRefused
+        && flagsOffError.code === 'PROVISIONING_REFUSED'
+        && !('password' in flagsOffError),
+      flagsOffError ? flagsOffError.code : 'no error');
+
+    // ── API least-privilege identity (M3) ──────────────────────────────────
+    const apiIdentity = await provisioning.ensureApiIdentity({ username: API_USER, password: API_PASSWORD });
+    record('API identity provisioned and verified', apiIdentity.username === API_USER
+      && apiIdentity.roleName === provisioning.API_ROLE);
+
+    const apiAcls = provisioning.apiServerAcls();
+    const apiPublishTopics = apiAcls
+      .filter((acl) => acl.acltype === 'publishClientSend')
+      .map((acl) => acl.topic);
+    record('api-server publish ACLs are scoped (no home-automation/#)', apiAcls.length > 0
+      && !apiPublishTopics.includes('home-automation/#')
+      && apiPublishTopics.includes('home-automation/esp/room/+/#')
+      && apiPublishTopics.includes('home-automation/esp/+/ota/check'));
+    record('api-server subscribe ACLs cover presence and ESP inbound topics',
+      apiAcls.some((acl) => acl.acltype === 'subscribePattern' && acl.topic === 'contech/presence/esp/+')
+      && apiAcls.some((acl) => acl.acltype === 'subscribePattern' && acl.topic === 'home-automation/esp/+/diag'));
+
+    const apiClient = track(await connectClient(broker.tlsUrl, {
+      caFile: broker.caFile,
+      username: API_USER,
+      password: API_PASSWORD,
+      clientId: `api-${process.pid}`
+    }));
+    const apiCommandTopic = `home-automation/esp/room/${boardOne.roomId}/cmd`;
+    await subscribe(shared, apiCommandTopic);
+    const apiCommandMsg = nextMessage(shared, apiCommandTopic);
+    await publish(apiClient, apiCommandTopic, '{"action":"on"}');
+    record('API identity can publish room commands', (await apiCommandMsg) === '{"action":"on"}');
+
+    const apiBoardPublishTopic = `${byId(boardOne.espId)}/auth`;
+    await subscribe(shared, apiBoardPublishTopic);
+    const apiBoardPublishDenied = await expectNoMessage(
+      shared,
+      apiBoardPublishTopic,
+      () => publish(apiClient, apiBoardPublishTopic, 'api-must-not-publish-board-topic')
+    );
+    record('API identity cannot publish on a board tree', apiBoardPublishDenied);
+
+    let apiForeignSubscribeDenied = false;
+    try {
+      await subscribe(apiClient, apiCommandTopic);
+    } catch {
+      apiForeignSubscribeDenied = true;
+    }
+    if (!apiForeignSubscribeDenied) {
+      apiForeignSubscribeDenied = await expectNoMessage(
+        apiClient,
+        apiCommandTopic,
+        () => publish(shared, apiCommandTopic, 'api-must-not-receive-command')
+      );
+    }
+    record('API identity cannot subscribe to room command topics', apiForeignSubscribeDenied);
+
+    const apiReceiveClient = track(await connectClient(broker.tlsUrl, {
+      caFile: broker.caFile,
+      username: API_USER,
+      password: API_PASSWORD,
+      clientId: `api-recv-${process.pid}`
+    }));
+    await subscribe(apiReceiveClient, 'home-automation/esp/+/status');
+    const statusTopic = `${byId(boardOne.espId)}/status`;
+    const statusMsg = nextMessage(apiReceiveClient, statusTopic);
+    await publish(clientOne, statusTopic, 'online');
+    record('API identity can receive board status', (await statusMsg) === 'online');
+
+    // ── Rotation and deprovision ───────────────────────────────────────────
     const rotatedPassword = provisioning.generateMqttPassword();
     await provisioning.ensureBoardPassword({ ...boardOne, password: rotatedPassword });
     record('old board password stops working after rotation',
-      await expectConnectFailure(boardOne.username, boardOne.password, `old-board-${process.pid}`));
-    const rotatedClient = await connectClient(boardOne.username, rotatedPassword, `new-board-${process.pid}`);
-    record('new board password works after rotation', true);
-    rotatedClient.end(true);
+      Boolean(await expectConnectRefused(broker.tlsUrl, {
+        caFile: broker.caFile,
+        username: boardOne.username,
+        password: boardOne.password,
+        clientId: `old-board-${process.pid}`
+      })));
+
+    const rotatedClient = track(await connectClient(broker.tlsUrl, {
+      caFile: broker.caFile,
+      username: boardOne.username,
+      password: rotatedPassword,
+      clientId: `new-board-${process.pid}`
+    }));
+    record('new board password works after rotation', Boolean(rotatedClient));
 
     await provisioning.deprovisionBoard({ roomId: boardTwo.roomId, username: boardTwo.username });
     record('deprovisioned board cannot connect',
-      await expectConnectFailure(boardTwo.username, boardTwo.password, `gone-board-${process.pid}`));
+      Boolean(await expectConnectRefused(broker.tlsUrl, {
+        caFile: broker.caFile,
+        username: boardTwo.username,
+        password: boardTwo.password,
+        clientId: `gone-board-${process.pid}`
+      })));
+    const boardTwoVerify = await provisioning.verifyBoardProvisioning({
+      roomId: boardTwo.roomId,
+      espId: boardTwo.espId
+    });
+    record('deprovisioned board has no residual broker policy', boardTwoVerify.valid === false);
 
-    clientOne.end(true);
-    clientTwo.end(true);
-    shared.end(true);
+    // ── HTTP integration: guard, refusal, admin dashboard ──────────────────
+    const { startServer } = require('./lib/bootstrap');
+    stopServer = require('./lib/bootstrap').stopServer;
+    const { request } = require('./lib/httpClient');
+    const jwt = require('jsonwebtoken');
+    const User = require('../src/models/User');
+    const Apartment = require('../src/models/Apartment');
+    const Room = require('../src/models/Room');
+    const MqttGuardState = require('../src/models/MqttGuardState');
+    const { SubscriptionPlan, Subscription } = require('../src/models/subscriptionSystemModels');
+    const seedSubscriptionLimits = require('../src/scripts/seedSubscriptionLimits');
+    const { getSharedAccountGuardState } = require('../src/services/sharedAccountGuard');
+    const { dashboardHandler } = require('../src/admin/dashboardHandler');
+
+    server = await startServer({ httpPort: HTTP_PORT, mongoUri: process.env.MONGODB_URI });
+    await seedSubscriptionLimits();
+    await Promise.all([
+      User.deleteMany({}), Apartment.deleteMany({}), Room.deleteMany({}), Subscription.deleteMany({}),
+      MqttGuardState.deleteMany({})
+    ]);
+
+    const user = await User.create({
+      name: 'Board Owner',
+      email: 'board-owner@mqtt-test.local',
+      password: 'TestPass123!',
+      role: 'customer',
+      active: true,
+      emailActivated: true
+    });
+    const plan = await SubscriptionPlan.findOne({ name: 'gold' });
+    await Subscription.create({ user: user._id, subscriptionPlan: plan._id, status: 'active', startDate: new Date() });
+    const apartment = await Apartment.create({ name: 'Board Apt', creator: user._id, members: [user._id] });
+    const token = jwt.sign({ id: user._id.toString(), role: 'customer' }, process.env.JWT_SECRET, { expiresIn: '1h' });
+
+    const created = await request(HTTP_PORT, 'POST', '/api/rooms-handler/rooms/create', {
+      name: 'Provisioned HTTP Room',
+      type: 'living_room',
+      apartment: apartment._id.toString(),
+      roomPassword: 'Pass1234!'
+    }, token);
+    const createdData = created.body && created.body.data;
+    const createdRoomDoc = createdData && createdData.room;
+    const createdBoardConfig = createdData && createdData.boardConfig;
+    record('room create succeeds with mandatory per-board MQTT credentials', created.statusCode === 201
+      && Boolean(createdRoomDoc) && createdRoomDoc.mqttProvisioningStatus === 'ready'
+      && createdBoardConfig && createdBoardConfig.mqtt_user === `board_${createdRoomDoc._id}`
+      && typeof createdBoardConfig.mqtt_pass === 'string' && createdBoardConfig.mqtt_pass.length === 32,
+    `status=${created.statusCode} room=${createdRoomDoc && createdRoomDoc._id}`);
+
+    if (createdRoomDoc) {
+      const verifyHttpBoard = await provisioning.verifyBoardProvisioning({
+        roomId: createdRoomDoc._id,
+        espId: createdRoomDoc.esp_id
+      });
+      record('HTTP-created room has a verified broker client/role', verifyHttpBoard.valid === true);
+    }
+
+    const guardBefore = await getSharedAccountGuardState();
+    const refused = await request(HTTP_PORT, 'POST', `/api/rooms/${createdRoomDoc && createdRoomDoc._id}/command`, {
+      action: 'on'
+    }, token);
+    const guardAfter = await getSharedAccountGuardState();
+    record('shared-account command on provisioned room refused 403 shared_account_refused',
+      refused.statusCode === 403
+        && refused.body && refused.body.error === 'shared_account_refused'
+        && refused.body.code === 'SHARED_ACCOUNT_REFUSED',
+      `status=${refused.statusCode} body=${JSON.stringify(refused.body).slice(0, 160)}`);
+    record('shared-account guard refusal is persisted with counter and timestamp',
+      guardAfter.sharedAccountRefusedTotal === guardBefore.sharedAccountRefusedTotal + 1
+        && Boolean(guardAfter.lastSharedUseAt)
+        && guardAfter.lastRefusedRoomId === String(createdRoomDoc && createdRoomDoc._id),
+      `before=${guardBefore.sharedAccountRefusedTotal} after=${guardAfter.sharedAccountRefusedTotal}`);
+
+    const unprovisionedRoom = await Room.create({
+      name: 'Unprovisioned Room',
+      type: 'other',
+      apartment: apartment._id,
+      creator: user._id,
+      users: [user._id]
+    });
+    const allowedCommand = await request(HTTP_PORT, 'POST', `/api/rooms/${unprovisionedRoom._id}/command`, {
+      action: 'on'
+    }, token);
+    record('shared-account command on room without per-board credentials is allowed',
+      allowedCommand.statusCode === 202,
+      `status=${allowedCommand.statusCode} body=${JSON.stringify(allowedCommand.body).slice(0, 120)}`);
+
+    // Fail closed: break only the dynsec admin credential for one room create.
+    process.env.MQTT_DYN_SEC_ADMIN_PASSWORD = 'wrong-admin-password';
+    const refusedCreate = await request(HTTP_PORT, 'POST', '/api/rooms-handler/rooms/create', {
+      name: 'Failed Provision Room',
+      type: 'bedroom',
+      apartment: apartment._id.toString(),
+      roomPassword: 'Pass1234!'
+    }, token);
+    process.env.MQTT_DYN_SEC_ADMIN_PASSWORD = ORIGINAL_ADMIN_PASSWORD;
+
+    record('provisioning failure returns 503 with no credentials', refusedCreate.statusCode === 503
+      && !JSON.stringify(refusedCreate.body || {}).includes('mqtt_user')
+      && !JSON.stringify(refusedCreate.body || {}).includes('mqtt_pass')
+      && refusedCreate.body && refusedCreate.body.code === 'PROVISIONING_REFUSED',
+    `status=${refusedCreate.statusCode} body=${JSON.stringify(refusedCreate.body).slice(0, 160)}`);
+
+    const failedRoom = await Room.findOne({ name: 'Failed Provision Room' });
+    record('failed provisioning marks room failed and stores no credential secret',
+      Boolean(failedRoom)
+        && failedRoom.mqttProvisioningStatus === 'failed'
+        && Boolean(failedRoom.mqttProvisioningError)
+        && failedRoom.mqttUsername === `board_${failedRoom._id}`
+        && failedRoom.mqttAclFingerprint === undefined,
+      failedRoom ? `status=${failedRoom.mqttProvisioningStatus}` : 'room missing');
+
+    if (failedRoom) {
+      const failedResidue = await provisioning.verifyBoardProvisioning({
+        roomId: failedRoom._id.toString(),
+        espId: failedRoom.esp_id
+      });
+      record('failed provisioning leaves no broker client or role residue', failedResidue.valid === false);
+
+      const failedCommand = await request(HTTP_PORT, 'POST', `/api/rooms/${failedRoom._id}/command`, {
+        action: 'on'
+      }, token);
+      record('failed room stays out of the shared-account command path',
+        failedCommand.statusCode === 403 && failedCommand.body
+          && failedCommand.body.error === 'shared_account_refused',
+        `status=${failedCommand.statusCode}`);
+
+      // Even after the API switches to its own broker identity, a failed
+      // provision stays out of the command path with 503 PROVISIONING_REFUSED.
+      const mqttContext = require('../src/mqtt/context');
+      const previousUsername = mqttContext.context.client && mqttContext.context.client.options
+        ? mqttContext.context.client.options.username
+        : undefined;
+      if (mqttContext.context.client && mqttContext.context.client.options) {
+        mqttContext.context.client.options.username = API_USER;
+      }
+      const failedCommandOwnIdentity = await request(HTTP_PORT, 'POST', `/api/rooms/${failedRoom._id}/command`, {
+        action: 'on'
+      }, token);
+      if (mqttContext.context.client && mqttContext.context.client.options) {
+        if (previousUsername === undefined) delete mqttContext.context.client.options.username;
+        else mqttContext.context.client.options.username = previousUsername;
+      }
+      record('failed room is refused with 503 on the API broker identity too',
+        failedCommandOwnIdentity.statusCode === 503
+          && failedCommandOwnIdentity.body
+          && failedCommandOwnIdentity.body.code === 'PROVISIONING_REFUSED',
+        `status=${failedCommandOwnIdentity.statusCode} body=${JSON.stringify(failedCommandOwnIdentity.body).slice(0, 120)}`);
+    }
+
+    const guardState = await getSharedAccountGuardState();
+    const dashboard = await dashboardHandler();
+    record('admin dashboard surfaces failed provisioning rooms',
+      dashboard.failedProvisioningRooms.some((room) => failedRoom && room._id === String(failedRoom._id))
+        && dashboard.stats.failedProvisioningRooms >= 1,
+      `listed=${dashboard.failedProvisioningRooms.length}`);
+    record('admin dashboard exposes persisted shared-account refusal counter',
+      dashboard.sharedAccountGuard.sharedAccountRefusedTotal === guardState.sharedAccountRefusedTotal
+        && dashboard.stats.sharedAccountRefusedTotal === guardState.sharedAccountRefusedTotal
+        && Boolean(dashboard.sharedAccountGuard.lastSharedUseAt),
+      `counter=${dashboard.sharedAccountGuard.sharedAccountRefusedTotal}`);
+
+    // ── M3 retirement preconditions ────────────────────────────────────────
+    const retirement = require('../src/retirement');
+    const now = Date.now();
+    const apiClientDoc = { username: API_USER, disabled: false, roles: [{ rolename: 'api-server' }] };
+    const apiRole = {
+      rolename: 'api-server',
+      acls: retirement.REQUIRED_ACLS.map((acl) => ({ ...acl, allow: true }))
+    };
+    const goodVerification = {
+      client: API_USER,
+      brokerUrl: broker.tlsUrl,
+      verifiedAt: new Date(now - 60000).toISOString(),
+      checks: {
+        publishCommand: true,
+        receiveStatus: true,
+        boardTreeDenied: true,
+        foreignRoomDenied: true
+      }
+    };
+    const goodConnections = {
+      clients: [{ clientId: 'api-1', username: API_USER, connected: true }]
+    };
+    const goodApproval = {
+      approvedBy: 'ops-lead',
+      approvedAt: new Date(now - 60000).toISOString()
+    };
+    const baseRetirement = {
+      sharedClient: SHARED_USER,
+      apiClient: API_USER,
+      targetBrokerUrl: broker.tlsUrl,
+      apiClientDoc,
+      apiRole,
+      verification: goodVerification,
+      connections: goodConnections,
+      approval: goodApproval,
+      now
+    };
+    const retirementRefuses = (overrides) => {
+      try {
+        retirement.assertRetirementAllowed({ ...baseRetirement, ...overrides });
+        return false;
+      } catch (error) {
+        return error instanceof retirement.RetirementRefused;
+      }
+    };
+    record('retirement refuses without replacement API identity', retirementRefuses({ apiClientDoc: null }));
+    record('retirement refuses missing API role ACL', retirementRefuses({
+      apiRole: { rolename: 'api-server', acls: apiRole.acls.slice(0, 1) }
+    }));
+    record('retirement refuses verification against another broker', retirementRefuses({
+      verification: { ...goodVerification, brokerUrl: 'mqtts://other-broker.invalid:8883' }
+    }));
+    record('retirement refuses while shared client is still connected', retirementRefuses({
+      connections: {
+        clients: [
+          ...goodConnections.clients,
+          { clientId: 'legacy-1', username: SHARED_USER, connected: true }
+        ]
+      }
+    }));
+    record('retirement refuses missing approval', retirementRefuses({ approval: null }));
+    record('retirement allows complete evidence', (() => {
+      const result = retirement.assertRetirementAllowed(baseRetirement);
+      return result.allowed === true && result.apiClient === API_USER;
+    })());
+
+    // ── M5 broker TLS cipher policy ────────────────────────────────────────
+    const configText = fs.readFileSync(broker.configFile, 'utf8');
+    record('broker config has exact TLS 1.2 ECDHE/AEAD cipher list',
+      configText.includes('ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305')
+      && !configText.includes('tls_ciphers'));
+    record('broker config has exact TLS 1.3 cipher list',
+      configText.includes('ciphers_tls1.3 TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256'));
+
+    const opensslHandshake = (cipher) => spawnSync('openssl', [
+      's_client', '-connect', `127.0.0.1:${broker.tlsPort}`, '-servername', 'localhost',
+      '-tls1_2', '-cipher', cipher
+    ], { input: '', encoding: 'utf8', timeout: 8000 });
+
+    const cbc = opensslHandshake('ECDHE-RSA-AES128-SHA');
+    const cbcOut = `${cbc.stdout || ''}\n${cbc.stderr || ''}`;
+    record('TLS 1.2 CBC-only client is refused',
+      !/Cipher is ECDHE-RSA-AES128-SHA/.test(cbcOut) && !/Cipher\s+: ECDHE-RSA-AES128-SHA/.test(cbcOut),
+      'CBC suite not negotiated');
+    const aead = opensslHandshake('ECDHE-RSA-AES128-GCM-SHA256');
+    const aeadOut = `${aead.stdout || ''}\n${aead.stderr || ''}`;
+    record('TLS 1.2 ECDHE/AEAD client succeeds',
+      /ECDHE-RSA-AES128-GCM-SHA256/.test(aeadOut) && !/Cipher is \(NONE\)/.test(aeadOut),
+      'GCM suite negotiated');
   } finally {
-    try { docker(['rm', '-f', CONTAINER]); } catch { /* ignore */ }
-    try {
-      docker([
-        'run', '--rm',
-        '-v', `${tempRoot}:/mnt`,
-        '--entrypoint', 'chown',
-        'eclipse-mosquitto:2.0.18',
-        '-R', `${process.getuid()}:${process.getgid()}`, '/mnt'
-      ]);
-    } catch { /* ignore */ }
-    try { fs.rmSync(tempRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+    for (const client of clients) {
+      try { client.end(true); } catch (_) { /* ignore */ }
+    }
+    if (server) {
+      try { await stopServer(); } catch (_) { /* ignore */ }
+    }
+    try { await broker.stop(); } catch (_) { /* ignore */ }
   }
 }
 
 main()
   .then(() => {
-    console.log(results.join('\n'));
-    console.log(`\n${passed} passed, ${failed} failed`);
+    summary();
     process.exit(failed === 0 ? 0 : 1);
   })
   .catch((error) => {
     console.error(error);
-    console.log(results.join('\n'));
-    console.log(`\n${passed} passed, ${failed} failed`);
+    summary();
     process.exit(1);
   });

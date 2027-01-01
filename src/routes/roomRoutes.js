@@ -15,6 +15,7 @@ const { updateRoomPassword } = require('../controllers/control/rooms/updateRoomP
 const { rotateCredentials } = require('../controllers/control/rooms/rotateCredentials');
 const { setRoomLocalKey } = require('../controllers/control/rooms/setRoomLocalKey');
 const { getRoomLocalKey } = require('../controllers/control/rooms/getRoomLocalKey');
+const { sendRoomCommand } = require('../controllers/control/rooms/sendRoomCommand');
 
 // Middleware for authentication (Ensures user is authenticated)
 const { protect } = require('../middleware/authMiddleware');
@@ -227,5 +228,6 @@ router.put('/rooms/:roomId/update-password', protect, requireRoomAccess(PERMISSI
 router.put('/rooms/:roomId/local-key', protect, requireRoomAccess(PERMISSIONS.CREDENTIAL_ROTATE), localKeyWriteLimiter, setRoomLocalKey);
 router.get('/rooms/:roomId/local-key', protect, requireRoomAccess(PERMISSIONS.DEVICE_CONTROL), localKeyReadLimiter, getRoomLocalKey);
 router.post('/rooms/:roomId/rotate-credentials', protect, requireRoomAccess(PERMISSIONS.CREDENTIAL_ROTATE), rotateCredentials);
+router.post('/rooms/:roomId/command', protect, requireRoomAccess(PERMISSIONS.DEVICE_CONTROL), sendRoomCommand);
 
 module.exports = router;

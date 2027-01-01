@@ -15,6 +15,7 @@ const mongoose = require('mongoose');
 
 const { startServer, stopServer } = require('./lib/bootstrap');
 const { request } = require('./lib/httpClient');
+const { installProvisioningStub } = require('./lib/provisioningStub');
 const seedAll = require('../src/scripts/seedSubscriptionLimits');
 const User = require('../src/models/User');
 const Apartment = require('../src/models/Apartment');
@@ -73,7 +74,8 @@ async function main() {
   process.env.ORG_INVITES_ENABLED = 'true';
   process.env.ORG_INVITE_RETURN_TOKEN = 'true';
   process.env.ROOM_SECRET_GENERATION_ENABLED = 'false';
-  process.env.MQTT_PER_BOARD_CREDENTIALS_ENABLED = 'false';
+  process.env.MQTT_PER_BOARD_CREDENTIALS_ENABLED = 'true';
+  installProvisioningStub();
 
   let server;
   try {

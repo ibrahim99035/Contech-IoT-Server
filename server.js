@@ -37,6 +37,7 @@ const TaskScheduler = require('./src/schedualr');
 const authRoutes = require('./src/routes/authRoutes');
 const apartmentRoutes = require('./src/routes/apartmentRoutes');
 const roomRoutes = require('./src/routes/roomRoutes');
+const roomCommandRoutes = require('./src/routes/roomCommandRoutes');
 const deviceRoutes = require('./src/routes/deviceRoutes');
 const taskRoutes = require('./src/routes/taskRoutes');
 const googleAssistantRoutes = require('./src/routes/googleAssistantRoutes');
@@ -73,6 +74,25 @@ async function startServer() {
 
     // Seed subscription system after DB connection
     await seedSubscriptionSystem();
+
+    // OTA metadata lives in MongoDB while release files live on the persistent
+    // OTA volume. Check at startup and periodically that both sides match and
+    // persist a visible alert if they do not.
+    try {
+      const { reconcileOtaStorage } = require('./src/services/otaReconciliation');
+      await reconcileOtaStorage({ notify: true });
+      const reconcileIntervalMs = Number(process.env.OTA_RECONCILE_INTERVAL_MS) > 0
+        ? Math.floor(Number(process.env.OTA_RECONCILE_INTERVAL_MS))
+        : 10 * 60 * 1000;
+      const reconcileTimer = setInterval(() => {
+        reconcileOtaStorage({ notify: true }).catch((error) => {
+          logger.warn('Periodic OTA storage reconciliation failed', { error: error.message });
+        });
+      }, reconcileIntervalMs);
+      if (typeof reconcileTimer.unref === 'function') reconcileTimer.unref();
+    } catch (reconcileError) {
+      logger.warn('Startup OTA storage reconciliation failed', { error: reconcileError.message });
+    }
 
     // Initialize Express app
     const app = express();
@@ -173,6 +193,7 @@ async function startServer() {
     app.use('/api/auth', authRoutes);
     app.use('/api/apartments-handler', apartmentRoutes);
     app.use('/api/rooms-handler', roomRoutes);
+    app.use('/api/rooms', roomCommandRoutes);
     app.use('/api/device-handler', deviceRoutes);
     app.use('/api/task-handler', taskRoutes);
     app.use('/api/images', imageRoutes); // to be removed later

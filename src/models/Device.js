@@ -40,14 +40,13 @@ const deviceSchema = new mongoose.Schema({
 // enforced. A caller-supplied component number is authoritative and must never
 // be regenerated — ESPs authenticate against the stored hash, so overwriting it
 // (or re-rolling it on a rename) silently bricks the device.
-deviceSchema.pre('validate', function (next) {
+deviceSchema.pre('validate', function () {
   if (this.isNew && !this.componentNumber) {
     const hash = crypto.createHash('sha256');
     this.componentNumber = hash
       .update(`${this.name}${Date.now()}${Math.random()}`)
       .digest('hex');
   }
-  next();
 });
 
 // Indexes for query performance
