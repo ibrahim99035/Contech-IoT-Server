@@ -242,6 +242,7 @@ async function startBroker({
   let tlsPort;
   let child = null;
   let containerName = null;
+  let logFile = '';
   let childOutput = '';
   const captureChild = (stream) => {
     if (!stream) return;
@@ -264,7 +265,6 @@ async function startBroker({
 
   try {
     let configFile;
-    let logFile;
     let spawnArgs;
     if (resolved.mode === 'native') {
       plainPort = await freePort();
